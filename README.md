@@ -1,7 +1,6 @@
 # Unlock Fps FreeFire (Android APK)
 
 Ứng dụng Android hỗ trợ **Unlock 120FPS / 144FPS Free Fire VN** trực tiếp trên điện thoại Xiaomi:
-- **Hỗ trợ ZIP đặt mật khẩu (`hung1408.`)**: Bạn có thể đặt file `FF_120fps.zip` và `FF_144fps.zip` (hoặc `120fps.zip` / `144fps.zip`) đã khóa mật khẩu `hung1408.` vào `app/src/main/assets/` trước khi build. Khi bấm **Chạy**, app tự giải nén tạm bằng mật khẩu, khôi phục xong tự xóa sạch cả bản tạm lẫn file trong `AllBackup`, đóng app Sao lưu và quay lại **Unlock Fps FreeFire**.
 - **Có bật Shizuku**: Tự động hoàn toàn (giải nén → đẩy vào `AllBackup` → quét `descript.xml` → tự mở Sao lưu & Khôi phục → OCR + tự bấm Khôi phục → xóa tệp → quay lại app Unlock).
 - **Chưa bật Shizuku**: Tự giải nén & chép file vào `AllBackup` và mở thẳng app Sao lưu Xiaomi để bạn bấm thủ công.
 
