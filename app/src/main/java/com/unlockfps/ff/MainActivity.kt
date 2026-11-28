@@ -1,0 +1,446 @@
+package com.unlockfps.ff
+
+import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.IBinder
+import android.os.StatFs
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.view.Gravity
+import android.widget.Button
+import android.widget.GridLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.unlockfps.ff.databinding.ActivityMainBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private val uiScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val stopFlag = AtomicBoolean(false)
+    private var isRunning = false
+    private var pendingFpsPick: String? = null
+
+    private var shellService: IShellService? = null
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(
+            ComponentName(BuildConfig.APPLICATION_ID, ShellUserService::class.java.name)
+        )
+            .daemon(false)
+            .processNameSuffix("shell_service")
+            .debuggable(BuildConfig.DEBUG)
+            .version(1)
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (binder != null && binder.pingBinder()) {
+                shellService = IShellService.Stub.asInterface(binder)
+                runOnUiThread {
+                    updateShizukuBadge()
+                    loadDeviceInfo()
+                    appendLog("✅ Đã kết nối dịch vụ Shizuku (tự động hoàn toàn).")
+                }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            shellService = null
+            runOnUiThread { updateShizukuBadge() }
+        }
+    }
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            bindShizukuService()
+        } else {
+            appendLog("⚠️ Bạn đã từ chối quyền Shizuku.")
+        }
+        updateShizukuBadge()
+    }
+
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread {
+            if (hasShizukuPermission()) bindShizukuService()
+            updateShizukuBadge()
+        }
+    }
+
+    private val pickZipLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val fps = pendingFpsPick ?: return@registerForActivityResult
+        pendingFpsPick = null
+        if (uri == null) return@registerForActivityResult
+        uiScope.launch {
+            val copied = withContext(Dispatchers.IO) { savePickedZip(fps, uri) }
+            if (copied != null) {
+                appendLog("📦 Đã lưu file Unlock ${fps}FPS: ${copied.name}")
+                startUnlockFps(fps)
+            } else {
+                appendLog("❌ Không đọc được file ZIP đã chọn.")
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+
+        setupListeners()
+        loadDeviceInfo()
+        updateShizukuBadge()
+        if (Shizuku.pingBinder() && hasShizukuPermission()) {
+            bindShizukuService()
+        }
+
+        appendLog("Ứng dụng khởi động — Unlock Fps FreeFire v1.0.0")
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+        uiScope.cancel()
+    }
+
+    private fun setupListeners() {
+        binding.btnShizukuStatus.setOnClickListener {
+            if (!Shizuku.pingBinder()) {
+                appendLog("⚠️ Shizuku chưa chạy — hãy mở app Shizuku và bật Gỡ lỗi không dây, hoặc app sẽ chạy ở chế độ chép file + mở Sao lưu.")
+                Toast.makeText(this, "Hãy bật Shizuku trên máy để tự động hoàn toàn", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!hasShizukuPermission()) {
+                Shizuku.requestPermission(1001)
+            } else if (shellService == null) {
+                bindShizukuService()
+            }
+        }
+
+        binding.btnRun120.setOnClickListener { startUnlockFps("120") }
+        binding.btnRun144.setOnClickListener { startUnlockFps("144") }
+        binding.btnPatternPicker.setOnClickListener { showPatternPickerDialog() }
+
+        binding.btnStop.setOnClickListener {
+            stopFlag.set(true)
+            appendLog("⏹️ Đã gửi yêu cầu dừng...")
+        }
+
+        binding.btnCopyLog.setOnClickListener {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("log", binding.tvLog.text))
+            Toast.makeText(this, "Đã copy nhật ký", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnClearLog.setOnClickListener {
+            binding.tvLog.text = ""
+        }
+    }
+
+    private fun hasShizukuPermission(): Boolean {
+        return try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun bindShizukuService() {
+        try {
+            if (Shizuku.pingBinder() && hasShizukuPermission()) {
+                Shizuku.bindUserService(userServiceArgs, serviceConnection)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateShizukuBadge() {
+        val active = shellService != null
+        if (active) {
+            binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_green)
+            binding.btnShizukuStatus.setTextColor(Color.parseColor("#86EFAC"))
+            binding.btnShizukuStatus.text = "ĐÃ BẬT SHIZUKU"
+        } else {
+            binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_red)
+            binding.btnShizukuStatus.setTextColor(Color.parseColor("#FCA5A5"))
+            binding.btnShizukuStatus.text = if (Shizuku.pingBinder()) "CẤP QUYỀN SHIZUKU" else "CHƯA BẬT SHIZUKU"
+        }
+    }
+
+    private fun loadDeviceInfo() {
+        uiScope.launch {
+            val info = withContext(Dispatchers.IO) { readDeviceInfo() }
+            binding.tvMarketName.text = info["market"] ?: Build.MODEL
+            binding.tvModel.text = Build.MODEL
+            binding.tvAndroid.text = "${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+            binding.tvRom.text = info["rom"] ?: Build.DISPLAY
+            binding.tvChip.text = info["chip"] ?: Build.HARDWARE
+            binding.tvRamRom.text = info["ram_rom"] ?: "—"
+            binding.tvBattery.text = info["battery"] ?: "—"
+        }
+    }
+
+    private fun readDeviceInfo(): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val ramGb = ((memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)) + 0.5).toInt()
+
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val totalRom = stat.totalBytes / (1024L * 1024L * 1024L)
+        val availRom = stat.availableBytes / (1024L * 1024L * 1024L)
+        out["ram_rom"] = "${ramGb}GB / ${availRom}G / ${totalRom}G"
+
+        val bat = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = bat?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val temp = (bat?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+        out["battery"] = if (level >= 0) "$level% • ${String.format(Locale.US, "%.1f°C", temp)}" else "—"
+
+        val svc = shellService
+        if (svc != null) {
+            val mk = svc.exec("getprop ro.product.marketname", 2).ifBlank {
+                svc.exec("getprop ro.product.vendor.marketname", 2)
+            }
+            val inc = svc.exec("getprop ro.build.version.incremental", 2)
+            val soc = svc.exec("getprop ro.soc.model", 2).ifBlank {
+                svc.exec("getprop ro.board.platform", 2)
+            }
+            if (mk.isNotBlank()) out["market"] = mk
+            if (inc.isNotBlank()) out["rom"] = inc
+            if (soc.isNotBlank()) out["chip"] = soc
+        } else {
+            out["market"] = "${Build.BRAND.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        }
+        return out
+    }
+
+    private fun resolveFpsZip(fps: String): File? {
+        val candidates = if (fps == "120") {
+            listOf("120fps.zip", "FFVN_120fps.zip", "FF_120fps.zip")
+        } else {
+            listOf("144fps.zip", "FFVN_144fps.zip", "FF_144fps.zip")
+        }
+
+        // 1. Ưu tiên file ZIP đóng gói sẵn trong assets/
+        val assetList = runCatching { assets.list("")?.toList() ?: emptyList() }.getOrDefault(emptyList())
+        val matchedAsset = candidates.firstOrNull { assetList.contains(it) }
+            ?: assetList.firstOrNull { it.lowercase(Locale.ROOT).endsWith(".zip") && it.contains(fps) }
+
+        if (matchedAsset != null) {
+            val cached = File(filesDir, matchedAsset)
+            if (!cached.exists()) {
+                assets.open(matchedAsset).use { inp ->
+                    cached.outputStream().use { out -> inp.copyTo(out) }
+                }
+            }
+            return cached
+        }
+
+        // 2. File đã chọn từ bộ nhớ máy trước đó
+        val savedDir = File(filesDir, "fps_$fps")
+        savedDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".zip", true) }?.let { return it }
+        return null
+    }
+
+    private fun savePickedZip(fps: String, uri: Uri): File? {
+        return try {
+            var fileName = "FF_${fps}fps.zip"
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) {
+                    fileName = c.getString(idx) ?: fileName
+                }
+            }
+            val dir = File(filesDir, "fps_$fps").apply {
+                if (exists()) deleteRecursively()
+                mkdirs()
+            }
+            val outFile = File(dir, fileName)
+            contentResolver.openInputStream(uri)?.use { inp ->
+                outFile.outputStream().use { out -> inp.copyTo(out) }
+            }
+            outFile
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun startUnlockFps(fps: String) {
+        if (isRunning) {
+            Toast.makeText(this, "Đang xử lý, vui lòng chờ...", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Nếu chưa có Shizuku, cần quyền All Files Access trên Android 11+ để chép vào /sdcard/MIUI/backup/AllBackup
+        if (shellService == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            appendLog("⚠️ Cần cấp quyền 'Quản lý tất cả tệp' (hoặc bật Shizuku) để chép vào AllBackup.")
+            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+            return
+        }
+
+        val zipFile = resolveFpsZip(fps)
+        if (zipFile == null || !zipFile.isFile) {
+            pendingFpsPick = fps
+            appendLog("📂 Chưa có file $fps FPS — hãy chọn file .zip trong bộ nhớ máy...")
+            pickZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            return
+        }
+
+        isRunning = true
+        stopFlag.set(false)
+        setButtonsEnabled(false)
+        val pin = binding.etPin.text?.toString() ?: ""
+        val pattern = binding.etPattern.text?.toString() ?: ""
+        appendLog("🚀 Bắt đầu Unlock ${fps}FPS: ${zipFile.name}")
+
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                RestoreEngine.runRestoreFlow(
+                    context = applicationContext,
+                    localZip = zipFile,
+                    remoteName = zipFile.name,
+                    pin = pin,
+                    pattern = pattern,
+                    shellService = shellService,
+                    stopFlag = stopFlag,
+                    onStep = { step, label ->
+                        runOnUiThread {
+                            binding.tvStepSummary.text = "Bước $step/7: $label"
+                        }
+                    },
+                    onProgress = { pct ->
+                        runOnUiThread { binding.progressBar.progress = pct }
+                    },
+                    onLog = { msg ->
+                        runOnUiThread { appendLog(msg) }
+                    }
+                )
+            }
+            isRunning = false
+            setButtonsEnabled(true)
+        }
+    }
+
+    private fun setButtonsEnabled(enabled: Boolean) {
+        binding.btnRun120.isEnabled = enabled
+        binding.btnRun144.isEnabled = enabled
+        binding.btnStop.isEnabled = !enabled
+    }
+
+    private fun appendLog(msg: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        binding.tvLog.append("[$ts] $msg\n")
+        binding.logScroll.post { binding.logScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+    }
+
+    private fun showPatternPickerDialog() {
+        val seq = mutableListOf<Int>()
+        binding.etPattern.text?.toString()?.forEach { ch ->
+            val d = ch - '0'
+            if (d in 1..9 && d !in seq) seq.add(d)
+        }
+
+        val root = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(40, 32, 40, 16)
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val seqTv = TextView(this).apply {
+            text = if (seq.isEmpty()) "Thứ tự: (trống)" else "Thứ tự: ${seq.joinToString(" → ")}"
+            textSize = 14f
+            setTextColor(Color.parseColor("#60A5FA"))
+            setPadding(0, 0, 0, 20)
+        }
+        root.addView(seqTv)
+
+        val grid = GridLayout(this).apply {
+            rowCount = 3
+            columnCount = 3
+        }
+        val btns = mutableMapOf<Int, Button>()
+        fun refresh() {
+            seqTv.text = if (seq.isEmpty()) "Thứ tự: (trống)" else "Thứ tự: ${seq.joinToString(" → ")}"
+            for ((num, b) in btns) {
+                val idx = seq.indexOf(num)
+                if (idx >= 0) {
+                    b.text = "● (${idx + 1})"
+                    b.setBackgroundColor(Color.parseColor("#1D6FE8"))
+                    b.setTextColor(Color.WHITE)
+                } else {
+                    b.text = "$num"
+                    b.setBackgroundColor(Color.parseColor("#252530"))
+                    b.setTextColor(Color.parseColor("#F4F4F5"))
+                }
+            }
+        }
+
+        for (num in 1..9) {
+            val b = Button(this).apply {
+                text = "$num"
+                setOnClickListener {
+                    if (num !in seq) {
+                        seq.add(num)
+                        refresh()
+                    }
+                }
+            }
+            val lp = GridLayout.LayoutParams().apply {
+                width = 160
+                height = 130
+                setMargins(10, 10, 10, 10)
+            }
+            grid.addView(b, lp)
+            btns[num] = b
+        }
+        refresh()
+        root.addView(grid)
+
+        AlertDialog.Builder(this)
+            .setTitle("Nhập hình vẽ mở khóa (3x3)")
+            .setView(root)
+            .setNeutralButton("Xóa lại") { _, _ ->
+                binding.etPattern.setText("")
+            }
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Lưu mẫu") { _, _ ->
+                binding.etPattern.setText(seq.joinToString(""))
+            }
+            .show()
+    }
+}

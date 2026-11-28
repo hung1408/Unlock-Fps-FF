@@ -1,0 +1,2 @@
+Dat 2 file ZIP (FF_120fps.zip va FF_144fps.zip, hoac 120fps.zip va 144fps.zip) vao thu muc app\src\main\assets\ nay truoc khi push len GitHub de tich hop san vao file .apk!
+(Neu khong dat san, ban van co the chon 2 file ZIP ngay trong bo nho dien thoai khi mo app.)
