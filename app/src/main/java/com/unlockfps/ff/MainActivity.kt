@@ -58,7 +58,7 @@ class MainActivity : AppCompatActivity() {
             .daemon(false)
             .processNameSuffix("shell_service")
             .debuggable(BuildConfig.DEBUG)
-            .version(1)
+            .version(2)
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -331,10 +331,13 @@ class MainActivity : AppCompatActivity() {
     private fun savePickedZip(fps: String, uri: Uri): File? {
         return try {
             var fileName = "FF_${fps}fps.zip"
+            var lastMod = 0L
             contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && c.moveToFirst()) {
-                    fileName = c.getString(idx) ?: fileName
+                if (c.moveToFirst()) {
+                    val idxName = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idxName >= 0) fileName = c.getString(idxName) ?: fileName
+                    val idxMod = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (idxMod >= 0) lastMod = c.getLong(idxMod)
                 }
             }
             val dir = File(filesDir, "fps_$fps").apply {
@@ -345,6 +348,7 @@ class MainActivity : AppCompatActivity() {
             contentResolver.openInputStream(uri)?.use { inp ->
                 outFile.outputStream().use { out -> inp.copyTo(out) }
             }
+            if (lastMod > 0L) outFile.setLastModified(lastMod)
             outFile
         } catch (_: Exception) {
             null

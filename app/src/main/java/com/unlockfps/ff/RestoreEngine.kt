@@ -3,6 +3,7 @@ package com.unlockfps.ff
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.os.ParcelFileDescriptor
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -91,32 +92,27 @@ object RestoreEngine {
         return "$day Tháng $mon $hm ($dmy)"
     }
 
-    fun scanAllBackupEntries(targetName: String, localHintXml: String?): Pair<Int, BackupEntry?> {
-        val dir = File(BACKUP_DIR)
-        val children = dir.listFiles() ?: return 0 to null
+    fun scanAllBackupEntries(
+        service: IShellService,
+        targetName: String,
+        localHintXml: String?
+    ): Pair<Int, BackupEntry?> {
+        val raw = runCatching { service.scanBackupDir(BACKUP_DIR) }.getOrDefault("")
+        if (raw.isBlank()) return 0 to null
         val list = mutableListOf<BackupEntry>()
-        for (item in children) {
-            var xml: String? = null
-            if (item.isDirectory) {
-                for (xn in listOf("descript.xml", "all_descript.xml", "select_descript.xml")) {
-                    val xf = File(item, xn)
-                    if (xf.isFile) {
-                        xml = runCatching { xf.readText() }.getOrNull()
-                        break
-                    }
-                }
-            } else if (item.isFile && item.name.lowercase(Locale.ROOT).endsWith(".zip")) {
-                xml = if (item.name == targetName && !localHintXml.isNullOrBlank()) {
-                    localHintXml
-                } else {
-                    readDescriptXmlFromLocalZip(item)
-                }
-            } else {
-                continue
+        for (line in raw.lines()) {
+            val parts = line.split("|", limit = 3)
+            if (parts.size < 2) continue
+            val name = parts[0].trim()
+            val mtimeMs = parts[1].trim().toLongOrNull() ?: 0L
+            var xml = parts.getOrNull(2) ?: ""
+            if (xml.isBlank() && name.equals(targetName, ignoreCase = true) && !localHintXml.isNullOrBlank()) {
+                xml = localHintXml
             }
-            val ts = extractDateEpochSec(xml, item.name, item.lastModified())
-            list.add(BackupEntry(ts, item.name, formatVnDate(ts)))
+            val ts = extractDateEpochSec(xml, name, mtimeMs)
+            list.add(BackupEntry(ts, name, formatVnDate(ts)))
         }
+        if (list.isEmpty()) return 0 to null
         val sorted = list.sortedByDescending { it.tsSec }
         val cleanTarget = targetName.substringBeforeLast('.')
         val rank = sorted.indexOfFirst {
@@ -127,9 +123,9 @@ object RestoreEngine {
     }
 
     fun ocrScreen(service: IShellService): List<OcrLineBox> {
-        val tmpPath = "/data/local/tmp/uf_ocr_screen.png"
-        service.exec("screencap -p $tmpPath", 6)
-        val bmp = BitmapFactory.decodeFile(tmpPath) ?: return emptyList()
+        val pfd = runCatching { service.captureScreenFd() }.getOrNull() ?: return emptyList()
+        val bmp = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { BitmapFactory.decodeStream(it) }
+            ?: return emptyList()
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val result = mutableListOf<OcrLineBox>()
         val latch = CountDownLatch(1)
@@ -239,9 +235,15 @@ object RestoreEngine {
 
         if (shellService != null) {
             shellService.exec("mkdir -p \"$BACKUP_DIR\"", 5)
-            val rc = shellService.copyFile(localZip.absolutePath, remotePath, localZip.lastModified())
-            if (rc != 0) {
-                onLog("❌ Lỗi chép file qua Shizuku (code=$rc)")
+            val errMsg = try {
+                ParcelFileDescriptor.open(localZip, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    shellService.copyFileFd(pfd, remotePath, localZip.lastModified())
+                }
+            } catch (e: Exception) {
+                "ERR: ${e.message}"
+            }
+            if (errMsg.isNotEmpty()) {
+                onLog("❌ Lỗi chép file qua Shizuku ($errMsg)")
                 return
             }
         } else {
@@ -268,7 +270,7 @@ object RestoreEngine {
             return
         }
 
-        val (rank, matchedEntry) = scanAllBackupEntries(remoteName, localHintXml)
+        val (rank, matchedEntry) = scanAllBackupEntries(shellService, remoteName, localHintXml)
         val timeHint = matchedEntry?.timeStr ?: "mới nhất"
         onLog("📅 Nhận diện '$remoteName' ($timeHint) tại vị trí #${rank + 1}")
 
