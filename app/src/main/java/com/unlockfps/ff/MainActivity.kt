@@ -141,6 +141,21 @@ class MainActivity : AppCompatActivity() {
             windowInsets
         }
 
+        // Bảo vệ màn hình chính: phải có phiên đăng nhập hợp lệ
+        val savedSession = AuthClient.getSavedSession(this)
+        if (savedSession == null) {
+            startActivity(Intent(this, LoginActivity::class.java))
+            finish()
+            return
+        }
+        val activeUser = intent.getStringExtra("auth_username") ?: savedSession.first
+        binding.btnLogout.text = "👤 $activeUser • Đăng xuất"
+        binding.btnLogout.setOnClickListener {
+            AuthClient.clearSession(this)
+            startActivity(Intent(this, LoginActivity::class.java))
+            finish()
+        }
+
         // Khôi phục PIN / Mẫu hình vẽ đã lưu
         val prefs = getSharedPreferences("uf_prefs", MODE_PRIVATE)
         binding.etPin.setText(prefs.getString("pin", ""))
