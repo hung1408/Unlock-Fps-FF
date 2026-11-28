@@ -21,12 +21,16 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
-import android.widget.GridLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.unlockfps.ff.databinding.ActivityMainBinding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -121,8 +125,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        WindowInsetsControllerCompat(window, binding.root).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootScroll) { v, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            windowInsets
+        }
+
+        // Khôi phục PIN / Mẫu hình vẽ đã lưu
+        val prefs = getSharedPreferences("uf_prefs", MODE_PRIVATE)
+        binding.etPin.setText(prefs.getString("pin", ""))
+        binding.etPattern.setText(prefs.getString("pattern", ""))
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
@@ -386,6 +408,10 @@ class MainActivity : AppCompatActivity() {
         setButtonsEnabled(false)
         val pin = binding.etPin.text?.toString() ?: ""
         val pattern = binding.etPattern.text?.toString() ?: ""
+        getSharedPreferences("uf_prefs", MODE_PRIVATE).edit()
+            .putString("pin", pin)
+            .putString("pattern", pattern)
+            .apply()
         appendLog("🚀 Bắt đầu Unlock ${fps}FPS: $displayName")
 
         uiScope.launch {
@@ -430,77 +456,63 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showPatternPickerDialog() {
-        val seq = mutableListOf<Int>()
-        binding.etPattern.text?.toString()?.forEach { ch ->
-            val d = ch - '0'
-            if (d in 1..9 && d !in seq) seq.add(d)
+        val density = resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (16 * density).toInt()
+        val boardPx = (260 * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, (8 * density).toInt())
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.parseColor("#16161B"))
         }
 
-        val root = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(40, 32, 40, 16)
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
+        val currentPat = binding.etPattern.text?.toString() ?: ""
         val seqTv = TextView(this).apply {
-            text = if (seq.isEmpty()) "Thứ tự: (trống)" else "Thứ tự: ${seq.joinToString(" → ")}"
-            textSize = 14f
+            text = if (currentPat.isBlank()) {
+                "Vuốt nối các chấm như màn hình khóa"
+            } else {
+                "Thứ tự: ${currentPat.toCharArray().joinToString(" → ")}"
+            }
+            textSize = 13f
             setTextColor(Color.parseColor("#60A5FA"))
-            setPadding(0, 0, 0, 20)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, (10 * density).toInt())
         }
         root.addView(seqTv)
 
-        val grid = GridLayout(this).apply {
-            rowCount = 3
-            columnCount = 3
-        }
-        val btns = mutableMapOf<Int, Button>()
-        fun refresh() {
-            seqTv.text = if (seq.isEmpty()) "Thứ tự: (trống)" else "Thứ tự: ${seq.joinToString(" → ")}"
-            for ((num, b) in btns) {
-                val idx = seq.indexOf(num)
-                if (idx >= 0) {
-                    b.text = "● (${idx + 1})"
-                    b.setBackgroundColor(Color.parseColor("#1D6FE8"))
-                    b.setTextColor(Color.WHITE)
+        val patternView = PatternLockView(this).apply {
+            setInitialPattern(currentPat)
+            onPatternChanged = { pat ->
+                seqTv.text = if (pat.isBlank()) {
+                    "Vuốt nối các chấm như màn hình khóa"
                 } else {
-                    b.text = "$num"
-                    b.setBackgroundColor(Color.parseColor("#252530"))
-                    b.setTextColor(Color.parseColor("#F4F4F5"))
+                    "Thứ tự: ${pat.toCharArray().joinToString(" → ")}"
                 }
             }
         }
+        root.addView(patternView, LinearLayout.LayoutParams(boardPx, boardPx))
 
-        for (num in 1..9) {
-            val b = Button(this).apply {
-                text = "$num"
-                setOnClickListener {
-                    if (num !in seq) {
-                        seq.add(num)
-                        refresh()
-                    }
-                }
-            }
-            val lp = GridLayout.LayoutParams().apply {
-                width = 160
-                height = 130
-                setMargins(10, 10, 10, 10)
-            }
-            grid.addView(b, lp)
-            btns[num] = b
-        }
-        refresh()
-        root.addView(grid)
-
-        AlertDialog.Builder(this)
-            .setTitle("Nhập hình vẽ mở khóa (3x3)")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Vẽ mẫu mở khóa")
             .setView(root)
-            .setNeutralButton("Xóa lại") { _, _ ->
-                binding.etPattern.setText("")
-            }
+            .setNeutralButton("Xóa lại", null)
             .setNegativeButton("Hủy", null)
             .setPositiveButton("Lưu mẫu") { _, _ ->
-                binding.etPattern.setText(seq.joinToString(""))
+                val pat = patternView.getPatternString()
+                binding.etPattern.setText(pat)
+                getSharedPreferences("uf_prefs", MODE_PRIVATE).edit()
+                    .putString("pattern", pat)
+                    .apply()
             }
-            .show()
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                patternView.clearPattern()
+            }
+        }
+        dialog.show()
     }
 }
