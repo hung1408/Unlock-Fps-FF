@@ -300,31 +300,31 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
-    private fun resolveFpsZip(fps: String): File? {
+    private fun resolveFpsZip(fps: String): Pair<File, Boolean>? {
         val candidates = if (fps == "120") {
-            listOf("120fps.zip", "FFVN_120fps.zip", "FF_120fps.zip")
+            listOf("120fps.zip", "FFVN_120fps.zip", "FF_120fps.zip", "Unlock_120FPS.zip")
         } else {
-            listOf("144fps.zip", "FFVN_144fps.zip", "FF_144fps.zip")
+            listOf("144fps.zip", "FFVN_144fps.zip", "FF_144fps.zip", "Unlock_144FPS.zip")
         }
 
-        // 1. Ưu tiên file ZIP đóng gói sẵn trong assets/
+        // 1. Ưu tiên file ZIP (kể cả đặt mật khẩu) đóng gói sẵn trong assets/
         val assetList = runCatching { assets.list("")?.toList() ?: emptyList() }.getOrDefault(emptyList())
         val matchedAsset = candidates.firstOrNull { assetList.contains(it) }
             ?: assetList.firstOrNull { it.lowercase(Locale.ROOT).endsWith(".zip") && it.contains(fps) }
 
         if (matchedAsset != null) {
-            val cached = File(filesDir, matchedAsset)
-            if (!cached.exists()) {
-                assets.open(matchedAsset).use { inp ->
-                    cached.outputStream().use { out -> inp.copyTo(out) }
-                }
+            val tmpAssetCopy = File(cacheDir, "asset_${System.currentTimeMillis()}_$matchedAsset")
+            assets.open(matchedAsset).use { inp ->
+                tmpAssetCopy.outputStream().use { out -> inp.copyTo(out) }
             }
-            return cached
+            return tmpAssetCopy to true
         }
 
         // 2. File đã chọn từ bộ nhớ máy trước đó
         val savedDir = File(filesDir, "fps_$fps")
-        savedDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".zip", true) }?.let { return it }
+        savedDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".zip", true) }?.let {
+            return it to false
+        }
         return null
     }
 
@@ -371,31 +371,34 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val zipFile = resolveFpsZip(fps)
-        if (zipFile == null || !zipFile.isFile) {
+        val resolved = resolveFpsZip(fps)
+        if (resolved == null || !resolved.first.isFile) {
             pendingFpsPick = fps
             appendLog("📂 Chưa có file $fps FPS — hãy chọn file .zip trong bộ nhớ máy...")
             pickZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             return
         }
+        val (zipFile, deleteTempSrcAfter) = resolved
+        val displayName = zipFile.name.replace(Regex("^asset_\\d+_"), "")
 
         isRunning = true
         stopFlag.set(false)
         setButtonsEnabled(false)
         val pin = binding.etPin.text?.toString() ?: ""
         val pattern = binding.etPattern.text?.toString() ?: ""
-        appendLog("🚀 Bắt đầu Unlock ${fps}FPS: ${zipFile.name}")
+        appendLog("🚀 Bắt đầu Unlock ${fps}FPS: $displayName")
 
         uiScope.launch {
             withContext(Dispatchers.IO) {
                 RestoreEngine.runRestoreFlow(
                     context = applicationContext,
-                    localZip = zipFile,
-                    remoteName = zipFile.name,
+                    srcZipFile = zipFile,
+                    remoteNameHint = displayName,
                     pin = pin,
                     pattern = pattern,
                     shellService = shellService,
                     stopFlag = stopFlag,
+                    deleteTempSrcAfter = deleteTempSrcAfter,
                     onStep = { step, label ->
                         runOnUiThread {
                             binding.tvStepSummary.text = "Bước $step/7: $label"

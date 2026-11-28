@@ -59,4 +59,7 @@ dependencies {
 
     // On-device offline OCR (works across FLAG_SECURE via Shizuku screencap)
     implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    // Encrypted ZIP decryption (ZipCrypto + AES-128/256)
+    implementation("net.lingala.zip4j:zip4j:2.11.5")
 }

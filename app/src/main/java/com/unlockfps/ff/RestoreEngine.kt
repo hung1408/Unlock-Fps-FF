@@ -1,12 +1,16 @@
 package com.unlockfps.ff
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import net.lingala.zip4j.ZipFile as Zip4jFile
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.CompressionMethod
 import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -27,12 +31,77 @@ data class BackupEntry(val tsSec: Double, val name: String, val timeStr: String)
 object RestoreEngine {
 
     const val BACKUP_DIR = "/sdcard/MIUI/backup/AllBackup"
+    const val DEFAULT_ZIP_PASSWORD = "hung1408."
 
     fun foldVi(input: String): String {
         val replaced = input.replace('đ', 'd').replace('Đ', 'D')
         val normalized = Normalizer.normalize(replaced, Normalizer.Form.NFKD)
             .replace(Regex("\\p{M}+"), "")
         return normalized.lowercase(Locale.ROOT).trim().replace(Regex("\\s+"), " ")
+    }
+
+    /**
+     * Nếu file ZIP có đặt mật khẩu (ZipCrypto hoặc AES), tự giải nén bằng mật khẩu mặc định:
+     * - Nếu bên trong là 1 file .zip con (MIUI backup ZIP) -> trả về file .zip con đó.
+     * - Nếu bên trong là nội dung backup trực tiếp (descript.xml + .bak) -> đóng gói lại không mật khẩu (STORE) để Xiaomi Backup đọc được.
+     * - Nếu file gốc không có mật khẩu -> giữ nguyên file gốc.
+     */
+    private fun prepareDecryptedZip(
+        srcZip: File,
+        desiredName: String,
+        workDir: File,
+        password: String,
+        onLog: (String) -> Unit
+    ): File {
+        val z4 = Zip4jFile(srcZip)
+        if (!z4.isEncrypted) {
+            return srcZip
+        }
+
+        onLog("🔐 Phát hiện ZIP có mật khẩu — đang tự động giải nén...")
+        val extractDir = File(workDir, "unzipped").apply { mkdirs() }
+        z4.setPassword(password.toCharArray())
+        z4.extractAll(extractDir.absolutePath)
+
+        // Trường hợp 1: Bên trong ZIP có sẵn file .zip con (ví dụ FF_120fps.zip)
+        val innerZips = extractDir.walkTopDown()
+            .filter { it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".zip") }
+            .toList()
+        if (innerZips.size == 1) {
+            onLog("🔓 Đã giải nén ZIP bên trong: ${innerZips.first().name}")
+            return innerZips.first()
+        }
+
+        // Trường hợp 2: Bên trong là dữ liệu MIUI backup trực tiếp (descript.xml / .bak)
+        val outName = if (desiredName.lowercase(Locale.ROOT).endsWith(".zip")) desiredName else "$desiredName.zip"
+        val plainZip = File(workDir, outName)
+        val topChildren = extractDir.listFiles()?.toList().orEmpty()
+        val payloadRoot = if (topChildren.size == 1 && topChildren.first().isDirectory &&
+            !File(extractDir, "descript.xml").exists()
+        ) {
+            topChildren.first()
+        } else {
+            extractDir
+        }
+
+        val params = ZipParameters().apply {
+            compressionMethod = CompressionMethod.STORE
+            isEncryptFiles = false
+        }
+        Zip4jFile(plainZip).use { outZ4 ->
+            payloadRoot.listFiles()?.forEach { child ->
+                if (child.isDirectory) {
+                    outZ4.addFolder(child, params)
+                } else if (child.isFile) {
+                    outZ4.addFile(child, params)
+                }
+            }
+        }
+        if (srcZip.lastModified() > 0L) {
+            plainZip.setLastModified(srcZip.lastModified())
+        }
+        onLog("🔓 Đã giải nén xong dữ liệu backup: ${plainZip.name}")
+        return plainZip
     }
 
     fun readDescriptXmlFromLocalZip(zipFile: File): String? {
@@ -212,168 +281,213 @@ object RestoreEngine {
         service.exec(cmds.joinToString(" && "), 6)
     }
 
+    private fun returnToUnlockApp(context: Context, service: IShellService) {
+        service.exec("am force-stop com.miui.backup", 6)
+        service.exec(
+            "am start -n ${context.packageName}/${MainActivity::class.java.name} -f 0x30020000",
+            6
+        )
+        runCatching {
+            val back = Intent(context, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            context.startActivity(back)
+        }
+    }
+
     fun runRestoreFlow(
         context: Context,
-        localZip: File,
-        remoteName: String,
+        srcZipFile: File,
+        remoteNameHint: String,
         pin: String,
         pattern: String,
         shellService: IShellService?,
         stopFlag: AtomicBoolean,
+        deleteTempSrcAfter: Boolean,
         onStep: (Int, String) -> Unit,
         onProgress: (Int) -> Unit,
         onLog: (String) -> Unit
     ) {
-        onStep(1, "Kiểm tra file & thư mục backup...")
-        onProgress(10)
-        val localHintXml = readDescriptXmlFromLocalZip(localZip)
-        val remotePath = "$BACKUP_DIR/$remoteName"
+        val workDir = File(context.cacheDir, "uf_work_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            onStep(1, "Kiểm tra & giải nén file...")
+            onProgress(10)
 
-        if (stopFlag.get()) return
-        onStep(2, "Đang chép $remoteName vào AllBackup...")
-        onProgress(25)
-
-        if (shellService != null) {
-            shellService.exec("mkdir -p \"$BACKUP_DIR\"", 5)
-            val errMsg = try {
-                ParcelFileDescriptor.open(localZip, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    shellService.copyFileFd(pfd, remotePath, localZip.lastModified())
-                }
+            val readyZip = try {
+                prepareDecryptedZip(
+                    srcZip = srcZipFile,
+                    desiredName = remoteNameHint,
+                    workDir = workDir,
+                    password = DEFAULT_ZIP_PASSWORD,
+                    onLog = onLog
+                )
             } catch (e: Exception) {
-                "ERR: ${e.message}"
-            }
-            if (errMsg.isNotEmpty()) {
-                onLog("❌ Lỗi chép file qua Shizuku ($errMsg)")
+                onLog("❌ Lỗi giải nén file ZIP (kiểm tra mật khẩu '$DEFAULT_ZIP_PASSWORD'): ${e.message}")
                 return
             }
-        } else {
-            val dir = File(BACKUP_DIR)
-            if (!dir.exists()) dir.mkdirs()
-            val dst = File(remotePath)
-            localZip.copyTo(dst, overwrite = true)
-            if (localZip.lastModified() > 0L) {
-                dst.setLastModified(localZip.lastModified())
-            }
-        }
-        onLog("✅ Đã đưa $remoteName vào $BACKUP_DIR")
-        onProgress(45)
 
-        if (shellService == null) {
-            onStep(4, "Đang mở app Sao lưu & Khôi phục...")
-            onProgress(100)
-            onLog("ℹ️ Chưa bật Shizuku — mở app Sao lưu Xiaomi để bạn chọn khôi phục thủ công.")
-            val launch = context.packageManager.getLaunchIntentForPackage("com.miui.backup")
-            if (launch != null) {
-                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-            }
-            return
-        }
+            val remoteName = readyZip.name
+            val localHintXml = readDescriptXmlFromLocalZip(readyZip)
+            val remotePath = "$BACKUP_DIR/$remoteName"
 
-        val (rank, matchedEntry) = scanAllBackupEntries(shellService, remoteName, localHintXml)
-        val timeHint = matchedEntry?.timeStr ?: "mới nhất"
-        onLog("📅 Nhận diện '$remoteName' ($timeHint) tại vị trí #${rank + 1}")
+            if (stopFlag.get()) return
+            onStep(2, "Đang đẩy $remoteName vào AllBackup...")
+            onProgress(25)
 
-        onStep(3, "Mở app Sao lưu & Khôi phục...")
-        onProgress(55)
-        shellService.exec("am start -n com.miui.backup/.local.LocalHomeActivity || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.miui.backup", 6)
-        Thread.sleep(500)
-
-        val (w, h) = getScreenSize(shellService)
-        var patternAttempts = 0
-        var localHomeDone = false
-        val deadline = System.currentTimeMillis() + 180_000L
-
-        while (!stopFlag.get() && System.currentTimeMillis() < deadline) {
-            val topWin = shellService.exec("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 4)
-            if (topWin.contains("ProgressPageActivity")) {
-                break
-            }
-            if (listOf("ConfirmLockPattern", "ConfirmCredential", "LockPattern", "Keyguard").any { topWin.contains(it) }) {
-                if (pattern.isNotBlank()) {
-                    if (patternAttempts >= 2) {
-                        onLog("⚠️ Đã thử vẽ mẫu 2 lần chưa mở được khóa.")
-                        return
+            if (shellService != null) {
+                shellService.exec("mkdir -p \"$BACKUP_DIR\"", 5)
+                val errMsg = try {
+                    ParcelFileDescriptor.open(readyZip, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        shellService.copyFileFd(pfd, remotePath, readyZip.lastModified())
                     }
-                    patternAttempts++
-                    val ratio = if (topWin.contains("Keyguard")) 0.50 else 0.39
-                    onLog("🔓 Tự vẽ hình mở khóa (lần $patternAttempts)...")
-                    drawPattern(shellService, pattern, w, h, ratio)
-                    Thread.sleep(900)
-                    continue
-                } else if (pin.isNotBlank()) {
-                    onLog("🔓 Tự nhập mã PIN...")
-                    shellService.exec("input text ${pin.trim()} && input keyevent 66", 5)
-                    Thread.sleep(900)
-                    continue
+                } catch (e: Exception) {
+                    "ERR: ${e.message}"
+                }
+                if (errMsg.isNotEmpty()) {
+                    onLog("❌ Lỗi chép file qua Shizuku ($errMsg)")
+                    return
+                }
+            } else {
+                val dir = File(BACKUP_DIR)
+                if (!dir.exists()) dir.mkdirs()
+                val dst = File(remotePath)
+                readyZip.copyTo(dst, overwrite = true)
+                if (readyZip.lastModified() > 0L) {
+                    dst.setLastModified(readyZip.lastModified())
                 }
             }
+            onLog("✅ Đã đưa $remoteName vào $BACKUP_DIR")
+            onProgress(45)
 
-            if (topWin.contains("LocalHomeActivity") && !localHomeDone) {
-                localHomeDone = true
-                onStep(4, "Đọc màn hình Sao lưu & Khôi phục...")
-                onProgress(65)
-                var ocr = ocrScreen(shellService)
-                var rowBox = findOcrTarget(ocr, dateHint = timeHint, yMin = (h * 0.22).toInt(), yMax = (h * 0.85).toInt())
-                if (rowBox == null) {
-                    val tabBox = findOcrTarget(ocr, keyword = "khoi phuc", yMin = (h * 0.14).toInt(), yMax = (h * 0.26).toInt())
-                    val tx = tabBox?.cx ?: (w * 0.73).toInt()
-                    val ty = tabBox?.cy ?: (h * 0.201).toInt()
-                    onLog("👆 Chạm tab 'Khôi phục' ($tx, $ty)...")
-                    shellService.exec("input tap $tx $ty", 4)
-                    Thread.sleep(850)
-                    ocr = ocrScreen(shellService)
-                    rowBox = findOcrTarget(ocr, dateHint = timeHint, yMin = (h * 0.22).toInt(), yMax = (h * 0.85).toInt())
+            if (shellService == null) {
+                onStep(4, "Đang mở app Sao lưu & Khôi phục...")
+                onProgress(100)
+                onLog("ℹ️ Chưa bật Shizuku — mở app Sao lưu Xiaomi để bạn chọn khôi phục thủ công.")
+                val launch = context.packageManager.getLaunchIntentForPackage("com.miui.backup")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
                 }
-                if (stopFlag.get()) return
-
-                onStep(5, "Chọn bản backup mục tiêu...")
-                onProgress(75)
-                val rx = rowBox?.cx ?: (w * 0.50).toInt()
-                val ry = rowBox?.cy ?: (h * (0.273 + rank.coerceAtMost(4) * 0.077)).toInt()
-                onLog("👆 Chọn '${rowBox?.text ?: remoteName}' ($rx, $ry)...")
-                shellService.exec("input tap $rx $ry", 4)
-                Thread.sleep(850)
-                if (stopFlag.get()) return
-
-                onStep(6, "Bấm Khôi phục & chờ hoàn tất...")
-                onProgress(85)
-                val detailOcr = ocrScreen(shellService)
-                val btnBox = findOcrTarget(detailOcr, keyword = "khoi phuc", yMin = (h * 0.72).toInt(), yMax = (h * 0.99).toInt())
-                val bx = btnBox?.cx ?: (w * 0.50).toInt()
-                val by = btnBox?.cy ?: (h * 0.925).toInt()
-                onLog("👆 Chạm nút 'Khôi phục' ($bx, $by)...")
-                shellService.exec("input tap $bx $by", 4)
-                break
+                return
             }
+
+            val (rank, matchedEntry) = scanAllBackupEntries(shellService, remoteName, localHintXml)
+            val timeHint = matchedEntry?.timeStr ?: "mới nhất"
+            onLog("📅 Nhận diện '$remoteName' ($timeHint) tại vị trí #${rank + 1}")
+
+            onStep(3, "Mở app Sao lưu & Khôi phục...")
+            onProgress(55)
+            shellService.exec(
+                "am start -n com.miui.backup/.local.LocalHomeActivity || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.miui.backup",
+                6
+            )
             Thread.sleep(500)
-        }
 
-        // Chờ khôi phục xong -> xóa âm thầm file vừa chép & thoát app Khôi phục
-        val waitDeadline = System.currentTimeMillis() + 240_000L
-        var sawProgress = false
-        val donePhrases = listOf("hoan tat", "hoan thanh", "da khoi phuc", "thanh cong", "restore completed", "completed")
-        while (!stopFlag.get() && System.currentTimeMillis() < waitDeadline) {
-            val topWin = shellService.exec("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 4)
-            if (topWin.contains("ProgressPageActivity")) {
-                sawProgress = true
-                val lines = ocrScreen(shellService)
-                val done = lines.any { ln ->
-                    donePhrases.any { ln.norm.contains(it) } || Regex("\\b(xong|done|finish)\\b").containsMatchIn(ln.norm)
+            val (w, h) = getScreenSize(shellService)
+            var patternAttempts = 0
+            var localHomeDone = false
+            val deadline = System.currentTimeMillis() + 180_000L
+
+            while (!stopFlag.get() && System.currentTimeMillis() < deadline) {
+                val topWin = shellService.exec("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 4)
+                if (topWin.contains("ProgressPageActivity")) {
+                    break
                 }
-                if (done) break
-            } else if (sawProgress && topWin.isNotBlank()) {
-                break
-            }
-            Thread.sleep(400)
-        }
+                if (listOf("ConfirmLockPattern", "ConfirmCredential", "LockPattern", "Keyguard").any { topWin.contains(it) }) {
+                    if (pattern.isNotBlank()) {
+                        if (patternAttempts >= 2) {
+                            onLog("⚠️ Đã thử vẽ mẫu 2 lần chưa mở được khóa.")
+                            return
+                        }
+                        patternAttempts++
+                        val ratio = if (topWin.contains("Keyguard")) 0.50 else 0.39
+                        onLog("🔓 Tự vẽ hình mở khóa (lần $patternAttempts)...")
+                        drawPattern(shellService, pattern, w, h, ratio)
+                        Thread.sleep(900)
+                        continue
+                    } else if (pin.isNotBlank()) {
+                        onLog("🔓 Tự nhập mã PIN...")
+                        shellService.exec("input text ${pin.trim()} && input keyevent 66", 5)
+                        Thread.sleep(900)
+                        continue
+                    }
+                }
 
-        if (!stopFlag.get()) {
-            shellService.deletePath(remotePath)
-            shellService.exec("am force-stop com.miui.backup && input keyevent 3", 6)
-            onStep(7, "Hoàn tất!")
-            onProgress(100)
-            onLog("✅ Khôi phục hoàn tất & đã thoát mục khôi phục!")
+                if (topWin.contains("LocalHomeActivity") && !localHomeDone) {
+                    localHomeDone = true
+                    onStep(4, "Đọc màn hình Sao lưu & Khôi phục...")
+                    onProgress(65)
+                    var ocr = ocrScreen(shellService)
+                    var rowBox = findOcrTarget(ocr, dateHint = timeHint, yMin = (h * 0.22).toInt(), yMax = (h * 0.85).toInt())
+                    if (rowBox == null) {
+                        val tabBox = findOcrTarget(ocr, keyword = "khoi phuc", yMin = (h * 0.14).toInt(), yMax = (h * 0.26).toInt())
+                        val tx = tabBox?.cx ?: (w * 0.73).toInt()
+                        val ty = tabBox?.cy ?: (h * 0.201).toInt()
+                        onLog("👆 Chạm tab 'Khôi phục' ($tx, $ty)...")
+                        shellService.exec("input tap $tx $ty", 4)
+                        Thread.sleep(850)
+                        ocr = ocrScreen(shellService)
+                        rowBox = findOcrTarget(ocr, dateHint = timeHint, yMin = (h * 0.22).toInt(), yMax = (h * 0.85).toInt())
+                    }
+                    if (stopFlag.get()) return
+
+                    onStep(5, "Chọn bản backup mục tiêu...")
+                    onProgress(75)
+                    val rx = rowBox?.cx ?: (w * 0.50).toInt()
+                    val ry = rowBox?.cy ?: (h * (0.273 + rank.coerceAtMost(4) * 0.077)).toInt()
+                    onLog("👆 Chọn '${rowBox?.text ?: remoteName}' ($rx, $ry)...")
+                    shellService.exec("input tap $rx $ry", 4)
+                    Thread.sleep(850)
+                    if (stopFlag.get()) return
+
+                    onStep(6, "Bấm Khôi phục & chờ hoàn tất...")
+                    onProgress(85)
+                    val detailOcr = ocrScreen(shellService)
+                    val btnBox = findOcrTarget(detailOcr, keyword = "khoi phuc", yMin = (h * 0.72).toInt(), yMax = (h * 0.99).toInt())
+                    val bx = btnBox?.cx ?: (w * 0.50).toInt()
+                    val by = btnBox?.cy ?: (h * 0.925).toInt()
+                    onLog("👆 Chạm nút 'Khôi phục' ($bx, $by)...")
+                    shellService.exec("input tap $bx $by", 4)
+                    break
+                }
+                Thread.sleep(500)
+            }
+
+            // Chờ khôi phục xong -> xóa âm thầm file trên AllBackup -> đóng Sao lưu -> quay lại app Unlock
+            val waitDeadline = System.currentTimeMillis() + 240_000L
+            var sawProgress = false
+            val donePhrases = listOf("hoan tat", "hoan thanh", "da khoi phuc", "thanh cong", "restore completed", "completed")
+            while (!stopFlag.get() && System.currentTimeMillis() < waitDeadline) {
+                val topWin = shellService.exec("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 4)
+                if (topWin.contains("ProgressPageActivity")) {
+                    sawProgress = true
+                    val lines = ocrScreen(shellService)
+                    val done = lines.any { ln ->
+                        donePhrases.any { ln.norm.contains(it) } || Regex("\\b(xong|done|finish)\\b").containsMatchIn(ln.norm)
+                    }
+                    if (done) break
+                } else if (sawProgress && topWin.isNotBlank()) {
+                    break
+                }
+                Thread.sleep(400)
+            }
+
+            if (!stopFlag.get()) {
+                shellService.deletePath(remotePath)
+                returnToUnlockApp(context, shellService)
+                onStep(7, "Hoàn tất!")
+                onProgress(100)
+                onLog("✅ Khôi phục hoàn tất!")
+            }
+        } finally {
+            workDir.deleteRecursively()
+            if (deleteTempSrcAfter) {
+                srcZipFile.delete()
+            }
         }
     }
 }
