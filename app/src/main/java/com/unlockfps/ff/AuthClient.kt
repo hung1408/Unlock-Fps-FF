@@ -36,13 +36,51 @@ object AuthClient {
         return "AND-$modelTag-$digest"
     }
 
-    fun request(action: String, username: String, password: String, deviceId: String): AuthResult {
-        val baseUrl = AuthConfig.AUTH_API_URL.trim()
+    fun getApiUrl(context: Context): String {
+        val fromAsset = readAssetTrimmed(context, "auth_url.txt")
+        if (fromAsset.startsWith("https://") || fromAsset.startsWith("http://")) {
+            return fromAsset
+        }
+        return AuthConfig.AUTH_API_URL.trim().trim('"', '\'')
+    }
+
+    private fun readAssetTrimmed(context: Context, assetName: String): String {
+        return runCatching {
+            context.assets.open(assetName).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                .trim()
+                .trim('"', '\'')
+        }.getOrDefault("")
+    }
+
+    private fun resolveContactUrl(context: Context, assetName: String, fallback: String, isZalo: Boolean): String {
+        val candidates = listOf(readAssetTrimmed(context, assetName), fallback.trim().trim('"', '\''))
+        for (raw in candidates) {
+            if (raw.isBlank() || raw.contains("PASTE_", ignoreCase = true)) continue
+            if (raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true)) {
+                return raw
+            }
+            if (isZalo && raw.all { it.isDigit() || it == '+' || it == ' ' }) {
+                val digits = raw.replace(" ", "")
+                if (digits.length >= 8) return "https://zalo.me/$digits"
+            }
+            return "https://$raw"
+        }
+        return ""
+    }
+
+    fun getContactFacebookUrl(context: Context): String =
+        resolveContactUrl(context, "contact_fb.txt", AuthConfig.ADMIN_FACEBOOK_URL, isZalo = false)
+
+    fun getContactZaloUrl(context: Context): String =
+        resolveContactUrl(context, "contact_zalo.txt", AuthConfig.ADMIN_ZALO_URL, isZalo = true)
+
+    fun request(context: Context, action: String, username: String, password: String, deviceId: String): AuthResult {
+        val baseUrl = getApiUrl(context)
         if (!baseUrl.startsWith("https://")) {
             return AuthResult(
                 ok = false,
                 code = "NO_URL",
-                msg = "Chưa cấu hình URL Google Apps Script trong AuthConfig.kt!"
+                msg = "Chưa cấu hình URL Google Apps Script trong assets/auth_url.txt!"
             )
         }
 
@@ -74,6 +112,13 @@ object AuthClient {
             while (status in listOf(301, 302, 303, 307, 308) && hops < 5) {
                 val loc = conn.getHeaderField("Location") ?: break
                 conn.disconnect()
+                if (loc.contains("accounts.google.com")) {
+                    return AuthResult(
+                        ok = false,
+                        code = "NOT_PUBLIC",
+                        msg = "Web App chưa mở công khai! Trong Apps Script → Deploy → hãy chọn 'Ai có quyền truy cập: Bất kỳ ai (Anyone)' và dùng link /exec."
+                    )
+                }
                 conn = (URL(loc).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = false
@@ -88,6 +133,18 @@ object AuthClient {
             val stream = if (status in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
             val rawText = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             conn.disconnect()
+
+            val trimmed = rawText.trimStart()
+            if (trimmed.startsWith("<")) {
+                val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                    .find(rawText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val detail = if (title.isNotBlank()) " ($title)" else ""
+                return AuthResult(
+                    ok = false,
+                    code = "HTML_RESP",
+                    msg = "Apps Script trả về HTML$detail — kiểm tra lại link /exec và đặt quyền truy cập Web App là 'Bất kỳ ai (Anyone)'!"
+                )
+            }
 
             val json = JSONObject(rawText)
             AuthResult(
