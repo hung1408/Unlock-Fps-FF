@@ -15,9 +15,41 @@ android {
         versionName = "1.55.0"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val fixedKeystore = file("debug.keystore")
+            if (!fixedKeystore.exists()) {
+                val certPem = file("signing/cert.pem")
+                val keyPem = file("signing/key.pem")
+                if (certPem.exists() && keyPem.exists()) {
+                    runCatching {
+                        ProcessBuilder(
+                            "openssl", "pkcs12", "-export",
+                            "-in", certPem.absolutePath,
+                            "-inkey", keyPem.absolutePath,
+                            "-out", fixedKeystore.absolutePath,
+                            "-name", "androiddebugkey",
+                            "-passout", "pass:android"
+                        ).redirectErrorStream(true).start().waitFor()
+                    }
+                }
+            }
+            if (fixedKeystore.exists()) {
+                storeFile = fixedKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
