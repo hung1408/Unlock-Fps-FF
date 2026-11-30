@@ -2,10 +2,8 @@ package com.unlockfps.ff
 
 import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.os.Bundle
 import android.view.View
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -51,12 +49,11 @@ class LoginActivity : AppCompatActivity() {
         binding.tabLogin.setOnClickListener { setMode(false) }
         binding.tabRegister.setOnClickListener { setMode(true) }
         binding.btnAuthSubmit.setOnClickListener { handleSubmit() }
-        binding.btnContactFb.setOnClickListener {
-            openContactUrl(AuthClient.getContactFacebookUrl(this), "Facebook")
-        }
-        binding.btnContactZalo.setOnClickListener {
-            openContactUrl(AuthClient.getContactZaloUrl(this), "Zalo")
-        }
+        AuthClient.bindContactButtons(
+            this,
+            binding.contactBar.btnContactFb,
+            binding.contactBar.btnContactZalo
+        )
 
         // Tự động kiểm tra lại phiên đăng nhập đã lưu (để khóa ngay nếu admin tắt kích hoạt)
         val saved = AuthClient.getSavedSession(this)
@@ -76,7 +73,6 @@ class LoginActivity : AppCompatActivity() {
         if (isBusy) return
         isRegisterMode = register
         binding.tvAuthStatus.visibility = View.GONE
-        binding.contactGroup.visibility = View.GONE
         if (register) {
             binding.tabRegister.setBackgroundResource(R.drawable.bg_btn_blue)
             binding.tabRegister.setTextColor(Color.WHITE)
@@ -94,42 +90,12 @@ class LoginActivity : AppCompatActivity() {
         }
     }
 
-    private fun showStatus(msg: String, isSuccess: Boolean = false, showContact: Boolean = false) {
+    private fun showStatus(msg: String, isSuccess: Boolean = false) {
         binding.tvAuthStatus.text = msg
         binding.tvAuthStatus.setTextColor(
             Color.parseColor(if (isSuccess) "#4ADE80" else "#FCA5A5")
         )
         binding.tvAuthStatus.visibility = View.VISIBLE
-        if (showContact) {
-            updateContactVisibility()
-        } else {
-            binding.contactGroup.visibility = View.GONE
-        }
-    }
-
-    private fun needsAdminContact(res: AuthResult): Boolean {
-        return res.code in setOf("PENDING", "NOT_ACTIVE", "DEVICE_LIMIT") ||
-            res.msg.contains("quản trị viên", ignoreCase = true)
-    }
-
-    private fun updateContactVisibility() {
-        val fb = AuthClient.getContactFacebookUrl(this)
-        val zalo = AuthClient.getContactZaloUrl(this)
-        binding.btnContactFb.visibility = if (fb.isNotBlank() || zalo.isBlank()) View.VISIBLE else View.GONE
-        binding.btnContactZalo.visibility = if (zalo.isNotBlank() || fb.isBlank()) View.VISIBLE else View.GONE
-        binding.contactGroup.visibility = View.VISIBLE
-    }
-
-    private fun openContactUrl(url: String, label: String) {
-        if (url.isBlank()) {
-            Toast.makeText(this, "Chưa cấu hình link $label quản trị viên.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure {
-            Toast.makeText(this, "Không mở được $label: $url", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun setBusy(busy: Boolean, label: String? = null) {
@@ -152,7 +118,7 @@ class LoginActivity : AppCompatActivity() {
                 openMain(res.username)
             } else {
                 AuthClient.clearSession(this@LoginActivity)
-                showStatus(res.msg, isSuccess = false, showContact = needsAdminContact(res))
+                showStatus(res.msg, isSuccess = false)
             }
         }
     }
@@ -180,7 +146,6 @@ class LoginActivity : AppCompatActivity() {
         val action = if (isRegisterMode) "register" else "login"
         setBusy(true, if (isRegisterMode) "Đang tạo tài khoản..." else "Đang đăng nhập...")
         binding.tvAuthStatus.visibility = View.GONE
-        binding.contactGroup.visibility = View.GONE
 
         uiScope.launch {
             val res = withContext(Dispatchers.IO) {
@@ -190,13 +155,13 @@ class LoginActivity : AppCompatActivity() {
             if (res.ok) {
                 if (isRegisterMode) {
                     setMode(false)
-                    showStatus(res.msg, isSuccess = true, showContact = needsAdminContact(res))
+                    showStatus(res.msg, isSuccess = true)
                 } else {
                     AuthClient.saveSession(this@LoginActivity, res.username.ifBlank { user }, pass)
                     openMain(res.username.ifBlank { user })
                 }
             } else {
-                showStatus(res.msg, isSuccess = false, showContact = needsAdminContact(res))
+                showStatus(res.msg, isSuccess = false)
             }
         }
     }

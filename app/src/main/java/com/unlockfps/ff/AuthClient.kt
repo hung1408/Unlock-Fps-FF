@@ -2,8 +2,12 @@ package com.unlockfps.ff
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.View
+import android.widget.Toast
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -73,6 +77,28 @@ object AuthClient {
 
     fun getContactZaloUrl(context: Context): String =
         resolveContactUrl(context, "contact_zalo.txt", AuthConfig.ADMIN_ZALO_URL, isZalo = true)
+
+    fun openContactUrl(context: Context, isZalo: Boolean) {
+        val url = if (isZalo) getContactZaloUrl(context) else getContactFacebookUrl(context)
+        val label = if (isZalo) "Zalo" else "Facebook"
+        if (url.isBlank()) {
+            Toast.makeText(context, "Chưa cấu hình link $label quản trị viên.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "Không mở được $label: $url", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun bindContactButtons(context: Context, fbBtn: View, zaloBtn: View) {
+        fbBtn.setOnClickListener { openContactUrl(context, isZalo = false) }
+        zaloBtn.setOnClickListener { openContactUrl(context, isZalo = true) }
+    }
 
     fun request(context: Context, action: String, username: String, password: String, deviceId: String): AuthResult {
         val baseUrl = getApiUrl(context)

@@ -523,5 +523,13 @@
                     android:textSize="11sp" />
             </ScrollView>
         </LinearLayout>
+
+        <!-- Luôn hiện khi vào tool -->
+        <include
+            android:id="@+id/contactBar"
+            layout="@layout/view_contact_bar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp" />
     </LinearLayout>
 </ScrollView>

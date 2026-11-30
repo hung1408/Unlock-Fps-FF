@@ -155,6 +155,11 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, LoginActivity::class.java))
             finish()
         }
+        AuthClient.bindContactButtons(
+            this,
+            binding.contactBar.btnContactFb,
+            binding.contactBar.btnContactZalo
+        )
 
         // Khôi phục PIN / Mẫu hình vẽ đã lưu
         val prefs = getSharedPreferences("uf_prefs", MODE_PRIVATE)
