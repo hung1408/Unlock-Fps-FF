@@ -172,7 +172,7 @@ class MainActivity : AppCompatActivity() {
 
         setupListeners()
         loadDeviceInfo()
-        appendLog("Ứng dụng khởi động — Unlock Fps FreeFire v1.0.0")
+        appendLog("Ứng dụng khởi động — Unlock Fps FreeFire")
         syncShizukuState(autoRequestPermission = true)
     }
 
