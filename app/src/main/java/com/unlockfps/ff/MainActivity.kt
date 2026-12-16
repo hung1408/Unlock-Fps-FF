@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     updateShizukuBadge()
                     loadDeviceInfo()
-                    appendLog("✅ Đã kết nối dịch vụ Shizuku (tự động hoàn toàn).")
+                    appendLog("✅ Đã kết nối dịch vụ Shizuku.")
                     val pendingFps = pendingStartAfterShizuku
                     pendingStartAfterShizuku = null
                     if (pendingFps != null && !isRunning) {
@@ -96,7 +96,7 @@ class MainActivity : AppCompatActivity() {
             bindShizukuService()
         } else {
             pendingStartAfterShizuku = null
-            appendLog("⚠️ Bạn đã từ chối quyền Shizuku — chưa thể giải nén file.")
+            appendLog("⚠️ Bạn đã từ chối quyền Shizuku.")
         }
         updateShizukuBadge()
     }
@@ -422,10 +422,10 @@ class MainActivity : AppCompatActivity() {
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             pendingStartAfterShizuku = null
-            appendLog("⚠️ Cần bật & cấp quyền Shizuku trước khi giải nén file!")
+            appendLog("⚠️ Cần bật & cấp quyền Shizuku trước khi chạy!")
             AlertDialog.Builder(this)
                 .setTitle("Yêu cầu quyền Shizuku")
-                .setMessage("Bạn cần bật dịch vụ Shizuku và cấp quyền trước khi giải nén và cài đặt Unlock ${fps}FPS.")
+                .setMessage("Bạn cần bật dịch vụ Shizuku và cấp quyền trước khi Unlock ${fps}FPS.")
                 .setPositiveButton("Mở Shizuku") { _, _ -> openShizukuApp() }
                 .setNegativeButton("Đóng", null)
                 .show()
@@ -434,7 +434,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (!hasShizukuPermission()) {
             pendingStartAfterShizuku = fps
-            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku trước khi giải nén file...")
+            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku trước khi Unlock...")
             runCatching { Shizuku.requestPermission(1001) }
                 .onFailure {
                     pendingStartAfterShizuku = null
@@ -447,7 +447,7 @@ class MainActivity : AppCompatActivity() {
         if (svc == null || !svc.asBinder().isBinderAlive) {
             shellService = null
             pendingStartAfterShizuku = fps
-            appendLog("⏳ Đang kết nối dịch vụ Shizuku, sẽ tự động giải nén sau khi sẵn sàng...")
+            appendLog("⏳ Đang kết nối dịch vụ Shizuku...")
             bindShizukuService()
             updateShizukuBadge()
             return false

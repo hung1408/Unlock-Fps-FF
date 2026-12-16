@@ -11,8 +11,8 @@ android {
         applicationId = "com.unlockfps.ff"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.55.1"
+        versionCode = 4
+        versionName = "1.56.0"
     }
 
     signingConfigs {

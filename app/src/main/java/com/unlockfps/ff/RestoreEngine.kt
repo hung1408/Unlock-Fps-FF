@@ -58,7 +58,7 @@ object RestoreEngine {
             return srcZip
         }
 
-        onLog("🔐 Phát hiện ZIP có mật khẩu — đang tự động giải nén...")
+        onLog("🔐 Đang tự động Unlock Fps...")
         val extractDir = File(workDir, "unzipped").apply { mkdirs() }
         z4.setPassword(password.toCharArray())
         z4.extractAll(extractDir.absolutePath)
