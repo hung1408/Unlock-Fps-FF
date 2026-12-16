@@ -96,7 +96,7 @@ class MainActivity : AppCompatActivity() {
             bindShizukuService()
         } else {
             pendingStartAfterShizuku = null
-            appendLog("⚠️ Bạn đã từ chối quyền Shizuku.")
+            appendLog("⚠️ Bạn đã từ chối quyền Shizuku — chưa thể giải nén file.")
         }
         updateShizukuBadge()
     }
@@ -182,12 +182,37 @@ class MainActivity : AppCompatActivity() {
         loadDeviceInfo()
         binding.tvAppVersionSub.text = "${BuildConfig.VERSION_NAME} • Unlock Fps FreeFire"
         binding.tvAppVersionSub.setOnClickListener {
-            appendLog("🔄 Đang kiểm tra bản cập nhật ")
-            UpdateChecker.checkForUpdate(this, force = true) { msg -> appendLog(msg) }
+            appendLog("🔄 Đang kiểm tra bản cập nhật...")
+            UpdateChecker.checkForUpdate(
+                this,
+                force = true,
+                showDialog = true,
+                onLog = { msg -> appendLog(msg) },
+                onUpdateAvailable = { info -> showUpdateBanner(info) }
+            )
         }
         appendLog("Kích hoạt thành công")
         syncShizukuState(autoRequestPermission = true)
-        UpdateChecker.checkForUpdate(this) { msg -> appendLog(msg) }
+        UpdateChecker.checkForUpdate(
+            this,
+            force = false,
+            showDialog = true,
+            onLog = { msg -> appendLog(msg) },
+            onUpdateAvailable = { info -> showUpdateBanner(info) }
+        )
+    }
+
+    private fun showUpdateBanner(info: UpdateInfo) {
+        val verClean = info.version.removePrefix("v").removePrefix("V")
+        binding.tvUpdateTitle.text = "🆕 Đã có bản mới: v$verClean"
+        binding.tvUpdateSub.text = "Hiện tại: v${BuildConfig.VERSION_NAME} • Nhấn Update để tải"
+        binding.updateBannerCard.visibility = android.view.View.VISIBLE
+        binding.btnBannerUpdate.setOnClickListener {
+            UpdateChecker.openUpdatePage(this, info)
+        }
+        binding.updateBannerCard.setOnClickListener {
+            UpdateChecker.showUpdateDialog(this, info) { msg -> appendLog(msg) }
+        }
     }
 
     override fun onResume() {

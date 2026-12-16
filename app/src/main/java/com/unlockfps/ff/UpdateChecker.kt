@@ -29,10 +29,12 @@ object UpdateChecker {
     private var cachedUpdate: UpdateInfo? = null
     @Volatile
     private var isChecking = false
-    @Volatile
-    private var promptedVersion: String? = null
+    private val shownForActivityAndVersion = mutableSetOf<String>()
+
     private var currentActivityRef: WeakReference<Activity>? = null
+    private var pendingShowDialog = false
     private var currentLogRef: ((String) -> Unit)? = null
+    private var currentBannerRef: ((UpdateInfo) -> Unit)? = null
 
     private fun readAssetTrimmed(context: Context, assetName: String): String {
         return runCatching {
@@ -147,22 +149,35 @@ object UpdateChecker {
         return null
     }
 
+    fun openUpdatePage(context: Context, info: UpdateInfo) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(info.pageUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "Không mở được GitHub: ${info.pageUrl}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun checkForUpdate(
         activity: Activity,
         force: Boolean = false,
-        onLog: ((String) -> Unit)? = null
+        showDialog: Boolean = true,
+        onLog: ((String) -> Unit)? = null,
+        onUpdateAvailable: ((UpdateInfo) -> Unit)? = null
     ) {
         currentActivityRef = WeakReference(activity)
+        pendingShowDialog = showDialog
         if (onLog != null) currentLogRef = onLog
+        if (onUpdateAvailable != null) currentBannerRef = onUpdateAvailable
 
         val repoSlug = getRepoSlug(activity)
         if (repoSlug.isBlank()) return
 
         val ready = cachedUpdate
         if (!force && ready != null) {
-            if (isNewerVersion(ready.version, BuildConfig.VERSION_NAME) && promptedVersion != ready.version) {
-                showUpdateDialog(activity, ready, currentLogRef)
-            }
+            deliverResult(activity, ready, force = false, showDialog = showDialog)
             return
         }
 
@@ -179,30 +194,46 @@ object UpdateChecker {
 
             cachedUpdate = info
             val targetActivity = currentActivityRef?.get() ?: activity
-            if (isNewerVersion(info.version, BuildConfig.VERSION_NAME)) {
-                if (force || promptedVersion != info.version) {
-                    showUpdateDialog(targetActivity, info, currentLogRef)
-                }
-            } else if (force && !targetActivity.isFinishing && !targetActivity.isDestroyed) {
-                Toast.makeText(
-                    targetActivity,
-                    "Bạn đang dùng phiên bản mới nhất (v${BuildConfig.VERSION_NAME}).",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
+            deliverResult(targetActivity, info, force = force, showDialog = pendingShowDialog || force)
         }
     }
 
-    private fun showUpdateDialog(
+    private fun deliverResult(
         activity: Activity,
         info: UpdateInfo,
-        onLog: ((String) -> Unit)?
+        force: Boolean,
+        showDialog: Boolean
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
-        promptedVersion = info.version
+
+        if (isNewerVersion(info.version, BuildConfig.VERSION_NAME)) {
+            currentBannerRef?.invoke(info)
+            val key = "${activity.javaClass.name}:${info.version}"
+            if (showDialog && (force || !shownForActivityAndVersion.contains(key))) {
+                showUpdateDialog(activity, info, currentLogRef)
+            }
+        } else if (force) {
+            Toast.makeText(
+                activity,
+                "Bạn đang dùng phiên bản mới nhất (v${BuildConfig.VERSION_NAME}).",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun showUpdateDialog(
+        activity: Activity,
+        info: UpdateInfo,
+        onLog: ((String) -> Unit)? = null
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val key = "${activity.javaClass.name}:${info.version}"
+        val firstTimeInScreen = shownForActivityAndVersion.add(key)
 
         val verClean = info.version.removePrefix("v").removePrefix("V")
-        onLog?.invoke("🆕 Đã có bản cập nhật mới: v$verClean")
+        if (firstTimeInScreen) {
+            onLog?.invoke("🆕 Đã có bản cập nhật mới trên GitHub: v$verClean")
+        }
 
         val msg = buildString {
             append("Đã có phiên bản mới: v$verClean\n")
@@ -217,11 +248,7 @@ object UpdateChecker {
             .setTitle("Có bản cập nhật mới")
             .setMessage(msg)
             .setPositiveButton("Update") { _, _ ->
-                runCatching {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.pageUrl)))
-                }.onFailure {
-                    Toast.makeText(activity, "Không mở được GitHub: ${info.pageUrl}", Toast.LENGTH_SHORT).show()
-                }
+                openUpdatePage(activity, info)
             }
             .setNegativeButton("Để sau", null)
             .show()

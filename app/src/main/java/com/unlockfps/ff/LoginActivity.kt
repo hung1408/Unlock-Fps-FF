@@ -54,10 +54,10 @@ class LoginActivity : AppCompatActivity() {
             binding.contactBar.btnContactFb,
             binding.contactBar.btnContactZalo
         )
-        UpdateChecker.checkForUpdate(this)
+        val saved = AuthClient.getSavedSession(this)
+        UpdateChecker.checkForUpdate(this, showDialog = (saved == null))
 
         // Tự động kiểm tra lại phiên đăng nhập đã lưu (để khóa ngay nếu admin tắt kích hoạt)
-        val saved = AuthClient.getSavedSession(this)
         if (saved != null) {
             binding.etUsername.setText(saved.first)
             binding.etPassword.setText(saved.second)
@@ -120,6 +120,7 @@ class LoginActivity : AppCompatActivity() {
             } else {
                 AuthClient.clearSession(this@LoginActivity)
                 showStatus(res.msg, isSuccess = false)
+                UpdateChecker.checkForUpdate(this@LoginActivity, showDialog = true)
             }
         }
     }
