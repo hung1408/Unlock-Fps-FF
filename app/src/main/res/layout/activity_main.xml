@@ -46,9 +46,10 @@
                     android:textStyle="bold" />
 
                 <TextView
+                    android:id="@+id/tvAppVersionSub"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="1.56.0 • Unlock Fps FreeFire"
+                    android:text="1.0.0 • Unlock Fps FreeFire"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
             </LinearLayout>

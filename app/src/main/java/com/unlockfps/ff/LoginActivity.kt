@@ -54,6 +54,7 @@ class LoginActivity : AppCompatActivity() {
             binding.contactBar.btnContactFb,
             binding.contactBar.btnContactZalo
         )
+        UpdateChecker.checkForUpdate(this)
 
         // Tự động kiểm tra lại phiên đăng nhập đã lưu (để khóa ngay nếu admin tắt kích hoạt)
         val saved = AuthClient.getSavedSession(this)

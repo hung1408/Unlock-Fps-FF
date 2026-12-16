@@ -180,8 +180,14 @@ class MainActivity : AppCompatActivity() {
 
         setupListeners()
         loadDeviceInfo()
-        appendLog("Kích hoạt thành công")
+        binding.tvAppVersionSub.text = "${BuildConfig.VERSION_NAME} • Unlock Fps FreeFire"
+        binding.tvAppVersionSub.setOnClickListener {
+            appendLog("🔄 Đang kiểm tra bản cập nhật ")
+            UpdateChecker.checkForUpdate(this, force = true) { msg -> appendLog(msg) }
+        }
+        appendLog("Unlock Fps FreeFire v${BuildConfig.VERSION_NAME}")
         syncShizukuState(autoRequestPermission = true)
+        UpdateChecker.checkForUpdate(this) { msg -> appendLog(msg) }
     }
 
     override fun onResume() {
@@ -434,7 +440,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (!hasShizukuPermission()) {
             pendingStartAfterShizuku = fps
-            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku trước khi Unlock...")
+            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku trước khi unlock...")
             runCatching { Shizuku.requestPermission(1001) }
                 .onFailure {
                     pendingStartAfterShizuku = null
