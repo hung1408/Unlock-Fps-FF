@@ -185,7 +185,7 @@ class MainActivity : AppCompatActivity() {
             appendLog("🔄 Đang kiểm tra bản cập nhật ")
             UpdateChecker.checkForUpdate(this, force = true) { msg -> appendLog(msg) }
         }
-        appendLog("Unlock Fps FreeFire v${BuildConfig.VERSION_NAME}")
+        appendLog("Kích hoạt thành công")
         syncShizukuState(autoRequestPermission = true)
         UpdateChecker.checkForUpdate(this) { msg -> appendLog(msg) }
     }
