@@ -9,8 +9,6 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import net.lingala.zip4j.ZipFile as Zip4jFile
-import net.lingala.zip4j.model.ZipParameters
-import net.lingala.zip4j.model.enums.CompressionMethod
 import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -19,7 +17,6 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipFile
 
 data class OcrLineBox(val text: String, val norm: String, val bounds: Rect) {
     val cx: Int get() = bounds.centerX()
@@ -41,85 +38,84 @@ object RestoreEngine {
     }
 
     /**
-     * Nếu file ZIP có đặt mật khẩu (ZipCrypto hoặc AES), tự giải nén bằng mật khẩu mặc định:
-     * - Nếu bên trong là 1 file .zip con (MIUI backup ZIP) -> trả về file .zip con đó.
-     * - Nếu bên trong là nội dung backup trực tiếp (descript.xml + .bak) -> đóng gói lại không mật khẩu (STORE) để Xiaomi Backup đọc được.
-     * - Nếu file gốc không có mật khẩu -> giữ nguyên file gốc.
+     * Giải nén toàn bộ file ZIP (kể cả có mật khẩu hoặc không mật khẩu) thành THƯ MỤC chuẩn MIUI backup
+     * để đẩy thẳng dạng thư mục vào /sdcard/MIUI/backup/AllBackup/<tên thư mục>.
      */
-    private fun prepareDecryptedZip(
+    private fun prepareBackupFolder(
         srcZip: File,
         desiredName: String,
         workDir: File,
         password: String,
         onLog: (String) -> Unit
-    ): File {
+    ): Pair<String, File> {
         val z4 = Zip4jFile(srcZip)
-        if (!z4.isEncrypted) {
-            return srcZip
-        }
-
-        onLog("🔐 Đang tự động Unlock Fps...")
         val extractDir = File(workDir, "unzipped").apply { mkdirs() }
-        z4.setPassword(password.toCharArray())
+        if (z4.isEncrypted) {
+            onLog("🔐 Đang tự động Unlock Fps...")
+            z4.setPassword(password.toCharArray())
+        } else {
+            onLog("🔐 Đang tự động Unlock Fps...")
+        }
         z4.extractAll(extractDir.absolutePath)
 
-        // Trường hợp 1: Bên trong ZIP có sẵn file .zip con (ví dụ FF_120fps.zip)
-        val innerZips = extractDir.walkTopDown()
+        // Loại bỏ thư mục rác macOS nếu có
+        File(extractDir, "__MACOSX").takeIf { it.exists() }?.deleteRecursively()
+
+        var contentRoot = extractDir
+
+        // Nếu bên trong gói chỉ chứa 1 file .zip con (chưa giải nén ra dữ liệu backup) -> giải nén tiếp thành thư mục
+        val topEntries = contentRoot.listFiles()?.toList().orEmpty()
+        val innerZips = contentRoot.walkTopDown()
             .filter { it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".zip") }
             .toList()
-        if (innerZips.size == 1) {
-            onLog("🔓 Đã giải nén ZIP bên trong: ${innerZips.first().name}")
-            return innerZips.first()
+        val hasAnyDescript = contentRoot.walkTopDown().any {
+            it.isFile && it.name.lowercase(Locale.ROOT) in setOf("descript.xml", "all_descript.xml", "select_descript.xml")
         }
-
-        // Trường hợp 2: Bên trong là dữ liệu MIUI backup trực tiếp (descript.xml / .bak)
-        val outName = if (desiredName.lowercase(Locale.ROOT).endsWith(".zip")) desiredName else "$desiredName.zip"
-        val plainZip = File(workDir, outName)
-        val topChildren = extractDir.listFiles()?.toList().orEmpty()
-        val payloadRoot = if (topChildren.size == 1 && topChildren.first().isDirectory &&
-            !File(extractDir, "descript.xml").exists()
-        ) {
-            topChildren.first()
-        } else {
-            extractDir
-        }
-
-        val params = ZipParameters().apply {
-            compressionMethod = CompressionMethod.STORE
-            isEncryptFiles = false
-        }
-        Zip4jFile(plainZip).use { outZ4 ->
-            payloadRoot.listFiles()?.forEach { child ->
-                if (child.isDirectory) {
-                    outZ4.addFolder(child, params)
-                } else if (child.isFile) {
-                    outZ4.addFile(child, params)
-                }
+        if (!hasAnyDescript && innerZips.size == 1 && topEntries.all {
+                (it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".zip")) || it.isDirectory
             }
+        ) {
+            val innerZip = innerZips.first()
+            val innerDir = File(workDir, "unzipped_inner").apply { mkdirs() }
+            val innerZ4 = Zip4jFile(innerZip)
+            if (innerZ4.isEncrypted) {
+                innerZ4.setPassword(password.toCharArray())
+            }
+            innerZ4.extractAll(innerDir.absolutePath)
+            File(innerDir, "__MACOSX").takeIf { it.exists() }?.deleteRecursively()
+            contentRoot = innerDir
         }
-        if (srcZip.lastModified() > 0L) {
-            plainZip.setLastModified(srcZip.lastModified())
+
+        // Nếu bên trong chỉ có đúng 1 thư mục con và ở ngoài không chứa descript.xml -> dùng thư mục con đó
+        val rootChildren = contentRoot.listFiles()?.toList().orEmpty()
+        val hasRootXml = listOf("descript.xml", "all_descript.xml", "select_descript.xml")
+            .any { File(contentRoot, it).isFile }
+        val payloadDir: File
+        val folderName: String
+        if (!hasRootXml && rootChildren.size == 1 && rootChildren.first().isDirectory) {
+            payloadDir = rootChildren.first()
+            folderName = payloadDir.name
+        } else {
+            payloadDir = contentRoot
+            folderName = desiredName.replace(Regex("\\.zip$", RegexOption.IGNORE_CASE), "")
+                .ifBlank { "FF_Backup" }
         }
-        onLog("🔓 Đã giải nén xong dữ liệu backup: ${plainZip.name}")
-        return plainZip
+
+        onLog("📁 Đã giải nén sẵn sàng thư mục: $folderName")
+        return folderName to payloadDir
     }
 
-    fun readDescriptXmlFromLocalZip(zipFile: File): String? {
-        return try {
-            ZipFile(zipFile).use { zf ->
-                val entries = zf.entries()
-                while (entries.hasMoreElements()) {
-                    val e = entries.nextElement()
-                    val low = e.name.lowercase(Locale.ROOT)
-                    if (!e.isDirectory && (low.endsWith("descript.xml") || low.endsWith("all_descript.xml"))) {
-                        return zf.getInputStream(e).bufferedReader().use { it.readText() }
-                    }
-                }
-                null
+    fun readDescriptXmlFromLocalDir(dir: File): String? {
+        for (xn in listOf("descript.xml", "all_descript.xml", "select_descript.xml")) {
+            val xf = File(dir, xn)
+            if (xf.isFile) {
+                return runCatching { xf.readText() }.getOrNull()
             }
-        } catch (_: Exception) {
-            null
         }
+        val nested = dir.walkTopDown().maxDepth(3).firstOrNull { f ->
+            f.isFile && f.name.lowercase(Locale.ROOT) in setOf("descript.xml", "all_descript.xml", "select_descript.xml")
+        }
+        return nested?.let { runCatching { it.readText() }.getOrNull() }
     }
 
     private fun extractDateEpochSec(xml: String?, fallbackName: String, fileMtimeMs: Long): Double {
@@ -317,8 +313,8 @@ object RestoreEngine {
             onStep(1, "Kiểm tra & giải nén file...")
             onProgress(10)
 
-            val readyZip = try {
-                prepareDecryptedZip(
+            val (remoteName, payloadDir) = try {
+                prepareBackupFolder(
                     srcZip = srcZipFile,
                     desiredName = remoteNameHint,
                     workDir = workDir,
@@ -330,37 +326,59 @@ object RestoreEngine {
                 return
             }
 
-            val remoteName = readyZip.name
-            val localHintXml = readDescriptXmlFromLocalZip(readyZip)
+            val localHintXml = readDescriptXmlFromLocalDir(payloadDir)
             val remotePath = "$BACKUP_DIR/$remoteName"
 
             if (stopFlag.get()) return
-            onStep(2, "Đang đẩy $remoteName vào AllBackup...")
+            onStep(2, "Đang đẩy thư mục $remoteName vào AllBackup...")
             onProgress(25)
 
             if (shellService != null) {
-                shellService.exec("mkdir -p \"$BACKUP_DIR\"", 5)
-                val errMsg = try {
-                    ParcelFileDescriptor.open(readyZip, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                        shellService.copyFileFd(pfd, remotePath, readyZip.lastModified())
-                    }
-                } catch (e: Exception) {
-                    "ERR: ${e.message}"
+                shellService.deletePath(remotePath)
+                shellService.exec("mkdir -p \"$remotePath\"", 5)
+
+                val allDirs = payloadDir.walkTopDown().filter { it.isDirectory && it != payloadDir }.toList()
+                for (d in allDirs) {
+                    if (stopFlag.get()) return
+                    val rel = d.relativeTo(payloadDir).invariantSeparatorsPath
+                    val safeSub = "$remotePath/$rel".replace("\"", "\\\"")
+                    shellService.exec("mkdir -p \"$safeSub\"", 4)
                 }
-                if (errMsg.isNotEmpty()) {
-                    onLog("❌ Lỗi chép file qua Shizuku ($errMsg)")
-                    return
+
+                val allFiles = payloadDir.walkTopDown().filter { it.isFile }.toList()
+                val totalFiles = allFiles.size.coerceAtLeast(1)
+                for ((idx, f) in allFiles.withIndex()) {
+                    if (stopFlag.get()) return
+                    val rel = f.relativeTo(payloadDir).invariantSeparatorsPath
+                    val dstFilePath = "$remotePath/$rel"
+                    val errMsg = try {
+                        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            shellService.copyFileFd(pfd, dstFilePath, f.lastModified())
+                        }
+                    } catch (e: Exception) {
+                        "ERR: ${e.message}"
+                    }
+                    if (errMsg.isNotEmpty()) {
+                        onLog("❌ Lỗi chép file '$rel' qua Shizuku ($errMsg)")
+                        return
+                    }
+                    val pct = 25 + (((idx + 1) * 20) / totalFiles)
+                    onProgress(pct.coerceIn(25, 45))
+                }
+
+                val dirMtime = payloadDir.lastModified().takeIf { it > 0L } ?: srcZipFile.lastModified()
+                if (dirMtime > 0L) {
+                    val touchT = SimpleDateFormat("yyyyMMddHHmm.ss", Locale.US).format(Date(dirMtime))
+                    val safeRoot = remotePath.replace("\"", "\\\"")
+                    shellService.exec("touch -t $touchT \"$safeRoot\"", 4)
                 }
             } else {
-                val dir = File(BACKUP_DIR)
-                if (!dir.exists()) dir.mkdirs()
-                val dst = File(remotePath)
-                readyZip.copyTo(dst, overwrite = true)
-                if (readyZip.lastModified() > 0L) {
-                    dst.setLastModified(readyZip.lastModified())
-                }
+                val targetDir = File(remotePath)
+                if (targetDir.exists()) targetDir.deleteRecursively()
+                targetDir.mkdirs()
+                payloadDir.copyRecursively(targetDir, overwrite = true)
             }
-            onLog("✅ Đã đưa $remoteName vào $BACKUP_DIR")
+            onLog("✅ Đã đưa thư mục $remoteName vào $BACKUP_DIR")
             onProgress(45)
 
             if (shellService == null) {

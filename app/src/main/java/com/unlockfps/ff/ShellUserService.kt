@@ -83,6 +83,14 @@ class ShellUserService : IShellService.Stub() {
                         break
                     }
                 }
+                if (xml.isEmpty()) {
+                    val nested = item.walkTopDown().maxDepth(2).firstOrNull { f ->
+                        f.isFile && f.name.lowercase(Locale.ROOT) in setOf("descript.xml", "all_descript.xml", "select_descript.xml")
+                    }
+                    if (nested != null) {
+                        xml = runCatching { nested.readText() }.getOrDefault("")
+                    }
+                }
             } else if (item.isFile && item.name.lowercase(Locale.ROOT).endsWith(".zip")) {
                 xml = try {
                     ZipFile(item).use { zf ->

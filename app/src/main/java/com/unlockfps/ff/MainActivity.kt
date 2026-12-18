@@ -96,7 +96,7 @@ class MainActivity : AppCompatActivity() {
             bindShizukuService()
         } else {
             pendingStartAfterShizuku = null
-            appendLog("⚠️ Bạn đã từ chối quyền Shizuku — chưa thể giải nén file.")
+            appendLog("⚠️ Bạn đã từ chối quyền Shizuku.")
         }
         updateShizukuBadge()
     }
@@ -191,7 +191,7 @@ class MainActivity : AppCompatActivity() {
                 onUpdateAvailable = { info -> showUpdateBanner(info) }
             )
         }
-        appendLog("Kích hoạt thành công")
+        appendLog("Ứng dụng khởi động — Unlock Fps FreeFire v${BuildConfig.VERSION_NAME}")
         syncShizukuState(autoRequestPermission = true)
         UpdateChecker.checkForUpdate(
             this,
@@ -465,7 +465,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (!hasShizukuPermission()) {
             pendingStartAfterShizuku = fps
-            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku trước khi unlock...")
+            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku...")
             runCatching { Shizuku.requestPermission(1001) }
                 .onFailure {
                     pendingStartAfterShizuku = null
