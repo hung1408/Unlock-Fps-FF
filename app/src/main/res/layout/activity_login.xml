@@ -194,7 +194,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
                 android:gravity="center"
-                android:text="Mã thiết bị: — • Tối đa 2 thiết bị / tài khoản"
+                android:text="Mã thiết bị: —"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
         </LinearLayout>

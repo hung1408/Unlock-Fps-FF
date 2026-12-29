@@ -44,7 +44,7 @@ class LoginActivity : AppCompatActivity() {
         }
 
         deviceId = AuthClient.getDeviceId(this)
-        binding.tvDeviceId.text = "Mã thiết bị: $deviceId • Giới hạn 2 thiết bị"
+        binding.tvDeviceId.text = "Mã thiết bị: $deviceId"
 
         binding.tabLogin.setOnClickListener { setMode(false) }
         binding.tabRegister.setOnClickListener { setMode(true) }

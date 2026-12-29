@@ -11,8 +11,8 @@ android {
         applicationId = "com.unlockfps.ff"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.56.4"
+        versionCode = 9
+        versionName = "1.56.5"
     }
 
     signingConfigs {
@@ -64,7 +64,7 @@ android {
     }
 
     androidResources {
-        noCompress += "zip"
+        noCompress += listOf("zip", "apk")
     }
 
     compileOptions {

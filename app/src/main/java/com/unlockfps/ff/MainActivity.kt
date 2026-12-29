@@ -56,6 +56,12 @@ class MainActivity : AppCompatActivity() {
     private var autoRequestedShizuku = false
     private var savedPattern: String = ""
 
+    // Đặt true ở bản Global (Free Fire & Free Fire Max), false ở bản Free Fire VN
+    private val isGlobalEdition = false
+    private var selectedOs: String = RestoreEngine.TARGET_OS_XIAOMI
+    private var selectedGame: String = "ff" // "ff" hoặc "ffmax" (chỉ dùng khi isGlobalEdition = true)
+    private var hiddenRestore: Boolean = true
+
     private var shellService: IShellService? = null
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -64,7 +70,7 @@ class MainActivity : AppCompatActivity() {
             .daemon(false)
             .processNameSuffix("shell_service")
             .debuggable(BuildConfig.DEBUG)
-            .version(2)
+            .version(6)
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -174,15 +180,30 @@ class MainActivity : AppCompatActivity() {
         binding.etPin.setText(prefs.getString("pin", ""))
         savedPattern = prefs.getString("pattern", "").orEmpty()
 
+        val brandLow = "${Build.BRAND} ${Build.MANUFACTURER} ${Build.MODEL}".lowercase(Locale.ROOT)
+        val defaultOs = if (brandLow.contains("nubia") || brandLow.contains("redmagic") || brandLow.contains("zte")) {
+            RestoreEngine.TARGET_OS_REDMAGIC
+        } else {
+            RestoreEngine.TARGET_OS_XIAOMI
+        }
+        selectedOs = prefs.getString("target_os", defaultOs) ?: defaultOs
+        selectedGame = prefs.getString("target_game", "ff") ?: "ff"
+        hiddenRestore = true
+        binding.cbHiddenRestore.isChecked = true
+        binding.cbHiddenRestore.visibility = android.view.View.GONE
+        binding.gameSelectorGroup.visibility = if (isGlobalEdition) android.view.View.VISIBLE else android.view.View.GONE
+        updateSelectionUi()
+
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
         Shizuku.addBinderDeadListener(shizukuDeadListener)
 
         setupListeners()
         loadDeviceInfo()
-        binding.tvAppVersionSub.text = "${BuildConfig.VERSION_NAME} • Unlock Fps FreeFire"
+        val appTag = if (isGlobalEdition) "Unlock Fps FF & MAX" else "Unlock Fps FreeFire VN"
+        binding.tvAppVersionSub.text = "${BuildConfig.VERSION_NAME} • $appTag"
         binding.tvAppVersionSub.setOnClickListener {
-            appendLog("🔄 Đang kiểm tra bản cập nhật...")
+            appendLog("🔄 Đang kiểm tra bản cập nhật trên GitHub...")
             UpdateChecker.checkForUpdate(
                 this,
                 force = true,
@@ -191,7 +212,7 @@ class MainActivity : AppCompatActivity() {
                 onUpdateAvailable = { info -> showUpdateBanner(info) }
             )
         }
-        appendLog("Ứng dụng khởi động — Unlock Fps FreeFire v${BuildConfig.VERSION_NAME}")
+        appendLog("Ứng dụng khởi động — $appTag v${BuildConfig.VERSION_NAME}")
         syncShizukuState(autoRequestPermission = true)
         UpdateChecker.checkForUpdate(
             this,
@@ -205,7 +226,7 @@ class MainActivity : AppCompatActivity() {
     private fun showUpdateBanner(info: UpdateInfo) {
         val verClean = info.version.removePrefix("v").removePrefix("V")
         binding.tvUpdateTitle.text = "🆕 Đã có bản mới: v$verClean"
-        binding.tvUpdateSub.text = "Hiện tại: v${BuildConfig.VERSION_NAME} • Nhấn Update để tải"
+        binding.tvUpdateSub.text = "Hiện tại: v${BuildConfig.VERSION_NAME} • Nhấn Update để tải trên GitHub"
         binding.updateBannerCard.visibility = android.view.View.VISIBLE
         binding.btnBannerUpdate.setOnClickListener {
             UpdateChecker.openUpdatePage(this, info)
@@ -258,6 +279,43 @@ class MainActivity : AppCompatActivity() {
             } else if (shellService == null || shellService?.asBinder()?.isBinderAlive != true) {
                 bindShizukuService()
             }
+        }
+
+        binding.btnOsXiaomi.setOnClickListener {
+            if (isRunning) return@setOnClickListener
+            selectedOs = RestoreEngine.TARGET_OS_XIAOMI
+            getSharedPreferences("uf_prefs", MODE_PRIVATE).edit().putString("target_os", selectedOs).apply()
+            updateSelectionUi()
+            appendLog("📱 Đã chọn chế độ: HyperOS/MIUI (Xiaomi Backup)")
+        }
+        binding.btnOsRedMagic.setOnClickListener {
+            if (isRunning) return@setOnClickListener
+            selectedOs = RestoreEngine.TARGET_OS_REDMAGIC
+            getSharedPreferences("uf_prefs", MODE_PRIVATE).edit().putString("target_os", selectedOs).apply()
+            updateSelectionUi()
+            appendLog("📱 Đã chọn chế độ: Nubia UI (RedMagic Z-Backup)")
+        }
+        binding.btnGameFF.setOnClickListener {
+            if (isRunning) return@setOnClickListener
+            selectedGame = "ff"
+            getSharedPreferences("uf_prefs", MODE_PRIVATE).edit().putString("target_game", selectedGame).apply()
+            updateSelectionUi()
+            appendLog("🎮 Đã chọn game: Free Fire")
+        }
+        binding.btnGameFFMax.setOnClickListener {
+            if (isRunning) return@setOnClickListener
+            selectedGame = "ffmax"
+            getSharedPreferences("uf_prefs", MODE_PRIVATE).edit().putString("target_game", selectedGame).apply()
+            updateSelectionUi()
+            appendLog("🎮 Đã chọn game: Free Fire Max")
+        }
+        binding.cbHiddenRestore.setOnCheckedChangeListener { _, isChecked ->
+            hiddenRestore = isChecked
+            getSharedPreferences("uf_prefs", MODE_PRIVATE).edit().putBoolean("hidden_restore", isChecked).apply()
+            appendLog(
+                if (isChecked) "🖥️ Đã bật chạy trên màn hình ảo (thử nghiệm)."
+                else "📱 Đã tắt màn hình ảo — sẽ mở app sao lưu trực tiếp."
+            )
         }
 
         binding.btnRun120.setOnClickListener { startUnlockFps("120") }
@@ -382,17 +440,98 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
-    private fun resolveFpsZip(fps: String): Pair<File, Boolean>? {
-        val candidates = if (fps == "120") {
-            listOf("120fps.zip", "FFVN_120fps.zip", "FF_120fps.zip", "Unlock_120FPS.zip")
+    private fun updateSelectionUi() {
+        val isRedMagic = selectedOs == RestoreEngine.TARGET_OS_REDMAGIC
+        if (isRedMagic) {
+            binding.btnOsRedMagic.setBackgroundResource(R.drawable.bg_btn_blue)
+            binding.btnOsRedMagic.setTextColor(Color.WHITE)
+            binding.btnOsXiaomi.setBackgroundColor(Color.TRANSPARENT)
+            binding.btnOsXiaomi.setTextColor(Color.parseColor("#9CA3AF"))
         } else {
-            listOf("144fps.zip", "FFVN_144fps.zip", "FF_144fps.zip", "Unlock_144FPS.zip")
+            binding.btnOsXiaomi.setBackgroundResource(R.drawable.bg_btn_blue)
+            binding.btnOsXiaomi.setTextColor(Color.WHITE)
+            binding.btnOsRedMagic.setBackgroundColor(Color.TRANSPARENT)
+            binding.btnOsRedMagic.setTextColor(Color.parseColor("#9CA3AF"))
+        }
+
+        if (isGlobalEdition) {
+            val isMax = selectedGame == "ffmax"
+            if (isMax) {
+                binding.btnGameFFMax.setBackgroundResource(R.drawable.bg_btn_blue)
+                binding.btnGameFFMax.setTextColor(Color.WHITE)
+                binding.btnGameFF.setBackgroundColor(Color.TRANSPARENT)
+                binding.btnGameFF.setTextColor(Color.parseColor("#9CA3AF"))
+                binding.tvGameCardTitle.text = "Free Fire Max"
+            } else {
+                binding.btnGameFF.setBackgroundResource(R.drawable.bg_btn_blue)
+                binding.btnGameFF.setTextColor(Color.WHITE)
+                binding.btnGameFFMax.setBackgroundColor(Color.TRANSPARENT)
+                binding.btnGameFFMax.setTextColor(Color.parseColor("#9CA3AF"))
+                binding.tvGameCardTitle.text = "Free Fire"
+            }
+        } else {
+            binding.tvGameCardTitle.text = "Free Fire VN"
+        }
+    }
+
+    private fun currentZipStorageKey(fps: String): String {
+        val osTag = if (selectedOs == RestoreEngine.TARGET_OS_REDMAGIC) "rm" else "xm"
+        val gameTag = if (isGlobalEdition) selectedGame else "vn"
+        return "fps_${osTag}_${gameTag}_$fps"
+    }
+
+    private fun resolveFpsZip(fps: String): Pair<File, Boolean>? {
+        val isRm = selectedOs == RestoreEngine.TARGET_OS_REDMAGIC
+        val osPrefix = if (isRm) "rm" else "xm"
+        val isMax = isGlobalEdition && selectedGame == "ffmax"
+
+        val candidates: List<String> = when {
+            isGlobalEdition && isMax -> listOf(
+                "${osPrefix}_ffmax_${fps}fps.zip",
+                "${osPrefix}_ff_max_${fps}fps.zip",
+                "${osPrefix}_max_${fps}fps.zip",
+                "${osPrefix}_ffmax_${fps}.zip",
+                "${osPrefix}_max_${fps}.zip"
+            )
+            isGlobalEdition && !isMax -> listOf(
+                "${osPrefix}_ff_${fps}fps.zip",
+                "${osPrefix}_${fps}fps.zip",
+                "${osPrefix}_ff_${fps}.zip",
+                "${osPrefix}_${fps}.zip"
+            )
+            isRm -> listOf(
+                "rm_${fps}fps.zip",
+                "rm_ff_${fps}fps.zip",
+                "rm_${fps}.zip",
+                "redmagic_${fps}fps.zip",
+                "nubia_${fps}fps.zip"
+            )
+            else -> listOf(
+                "xm_${fps}fps.zip",
+                "xm_ff_${fps}fps.zip",
+                "xm_${fps}.zip",
+                "${fps}fps.zip",
+                "FFVN_${fps}fps.zip",
+                "FF_${fps}fps.zip",
+                "Unlock_${fps}FPS.zip"
+            )
         }
 
         // 1. Ưu tiên file ZIP (kể cả đặt mật khẩu) đóng gói sẵn trong assets/
         val assetList = runCatching { assets.list("")?.toList() ?: emptyList() }.getOrDefault(emptyList())
-        val matchedAsset = candidates.firstOrNull { assetList.contains(it) }
-            ?: assetList.firstOrNull { it.lowercase(Locale.ROOT).endsWith(".zip") && it.contains(fps) }
+        val matchedAsset = candidates.firstNotNullOfOrNull { cand ->
+            assetList.firstOrNull { it.equals(cand, ignoreCase = true) }
+        } ?: assetList.firstOrNull { fn ->
+            val low = fn.lowercase(Locale.ROOT)
+            if (!low.endsWith(".zip") || !low.contains(fps)) return@firstOrNull false
+            val looksRm = low.startsWith("rm_") || low.startsWith("rm-") || low.contains("redmagic") || low.contains("nubia")
+            val looksMax = low.contains("ffmax") || low.contains("ff_max") || low.contains("_max") || low.contains("-max")
+            if (isRm && !looksRm) return@firstOrNull false
+            if (!isRm && looksRm) return@firstOrNull false
+            if (isGlobalEdition && isMax && !looksMax) return@firstOrNull false
+            if (isGlobalEdition && !isMax && looksMax) return@firstOrNull false
+            true
+        }
 
         if (matchedAsset != null) {
             val tmpAssetCopy = File(cacheDir, "asset_${System.currentTimeMillis()}_$matchedAsset")
@@ -402,8 +541,8 @@ class MainActivity : AppCompatActivity() {
             return tmpAssetCopy to true
         }
 
-        // 2. File đã chọn từ bộ nhớ máy trước đó
-        val savedDir = File(filesDir, "fps_$fps")
+        // 2. File đã chọn từ bộ nhớ máy trước đó (tách riêng theo OS + Game + FPS)
+        val savedDir = File(filesDir, currentZipStorageKey(fps))
         savedDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".zip", true) }?.let {
             return it to false
         }
@@ -412,7 +551,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun savePickedZip(fps: String, uri: Uri): File? {
         return try {
-            var fileName = "FF_${fps}fps.zip"
+            val osPrefix = if (selectedOs == RestoreEngine.TARGET_OS_REDMAGIC) "rm" else "xm"
+            var fileName = "${osPrefix}_${fps}fps.zip"
             var lastMod = 0L
             contentResolver.query(uri, null, null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
@@ -422,7 +562,7 @@ class MainActivity : AppCompatActivity() {
                     if (idxMod >= 0) lastMod = c.getLong(idxMod)
                 }
             }
-            val dir = File(filesDir, "fps_$fps").apply {
+            val dir = File(filesDir, currentZipStorageKey(fps)).apply {
                 if (exists()) deleteRecursively()
                 mkdirs()
             }
@@ -497,10 +637,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val osLabel = if (selectedOs == RestoreEngine.TARGET_OS_REDMAGIC) "Nubia UI (Z-Backup)" else "HyperOS/MIUI"
+        val gameLabel = if (isGlobalEdition) (if (selectedGame == "ffmax") "FF Max" else "FF") else "FF VN"
         val resolved = resolveFpsZip(fps)
         if (resolved == null || !resolved.first.isFile) {
             pendingFpsPick = fps
-            appendLog("📂 Chưa có file $fps FPS — hãy chọn file .zip trong bộ nhớ máy...")
+            appendLog("📂 Chưa có file $osLabel • $gameLabel ${fps}FPS — hãy chọn file .zip trong bộ nhớ máy...")
             pickZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             return
         }
@@ -516,8 +658,10 @@ class MainActivity : AppCompatActivity() {
             .putString("pin", pin)
             .putString("pattern", pattern)
             .apply()
-        appendLog("🚀 Bắt đầu Unlock ${fps}FPS: $displayName")
+        appendLog("🚀 Bắt đầu Unlock $gameLabel ${fps}FPS [$osLabel]: $displayName")
 
+        val activeOs = selectedOs
+        val useHiddenMode = hiddenRestore
         uiScope.launch {
             withContext(Dispatchers.IO) {
                 RestoreEngine.runRestoreFlow(
@@ -526,6 +670,8 @@ class MainActivity : AppCompatActivity() {
                     remoteNameHint = displayName,
                     pin = pin,
                     pattern = pattern,
+                    targetOs = activeOs,
+                    hiddenMode = useHiddenMode,
                     shellService = shellService,
                     stopFlag = stopFlag,
                     deleteTempSrcAfter = deleteTempSrcAfter,
@@ -550,6 +696,11 @@ class MainActivity : AppCompatActivity() {
     private fun setButtonsEnabled(enabled: Boolean) {
         binding.btnRun120.isEnabled = enabled
         binding.btnRun144.isEnabled = enabled
+        binding.btnOsXiaomi.isEnabled = enabled
+        binding.btnOsRedMagic.isEnabled = enabled
+        binding.btnGameFF.isEnabled = enabled
+        binding.btnGameFFMax.isEnabled = enabled
+        binding.cbHiddenRestore.isEnabled = enabled
         binding.btnStop.isEnabled = !enabled
     }
 

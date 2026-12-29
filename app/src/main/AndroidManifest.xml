@@ -10,6 +10,7 @@
 
     <queries>
         <package android:name="com.miui.backup" />
+        <package android:name="cuuca.sendfiles.Activity" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.android.settings" />
     </queries>
@@ -17,7 +18,7 @@
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="Unlock Fps FreeFire"
+        android:label="Unlock Fps FreeFire VN"
         android:requestLegacyExternalStorage="true"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
