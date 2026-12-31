@@ -212,7 +212,7 @@ class MainActivity : AppCompatActivity() {
                 onUpdateAvailable = { info -> showUpdateBanner(info) }
             )
         }
-        appendLog("Ứng dụng khởi động — $appTag v${BuildConfig.VERSION_NAME}")
+        appendLog("✅ Kích hoạt thành công")
         syncShizukuState(autoRequestPermission = true)
         UpdateChecker.checkForUpdate(
             this,

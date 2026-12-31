@@ -366,23 +366,28 @@ object RestoreEngine {
         return activitiesOut to winOut
     }
 
-    /** Xác định chính xác displayId đang hiển thị màn hình khóa/xác nhận mẫu vẽ. */
-    private fun findLockDisplayId(activitiesOut: String, winOut: String): Int? {
+    private val PERM_KEYWORDS = listOf("GrantPermissions", "permissioncontroller", "PermissionActivity", "permission")
+
+    private fun findDisplayByKeywords(activitiesOut: String, winOut: String, keywords: List<String>): Int? {
         if (activitiesOut.isNotBlank()) {
             val sections = activitiesOut.split(Regex("(?=Display #\\d+)"))
             for (sec in sections) {
                 val trimmed = sec.trimStart()
                 val m = Regex("^Display #(\\d+)").find(trimmed) ?: continue
-                if (LOCK_KEYWORDS.any { trimmed.contains(it) }) {
+                if (keywords.any { trimmed.contains(it, ignoreCase = true) }) {
                     return m.groupValues[1].toIntOrNull()
                 }
             }
         }
-        if (LOCK_KEYWORDS.any { winOut.contains(it) }) {
+        if (keywords.any { winOut.contains(it, ignoreCase = true) }) {
             return 0
         }
         return null
     }
+
+    /** Xác định chính xác displayId đang hiển thị màn hình khóa/xác nhận mẫu vẽ. */
+    private fun findLockDisplayId(activitiesOut: String, winOut: String): Int? =
+        findDisplayByKeywords(activitiesOut, winOut, LOCK_KEYWORDS)
 
     private fun isKeyguardOnDisplay(activitiesOut: String, winOut: String, displayId: Int): Boolean {
         if (activitiesOut.isNotBlank()) {
@@ -599,16 +604,47 @@ object RestoreEngine {
         return true
     }
 
+    private fun isNegativeDialogText(norm: String): Boolean {
+        return norm.contains("khong cho phep") ||
+            norm.contains("khong dong y") ||
+            norm.contains("tu choi") ||
+            norm.contains("don't allow") ||
+            norm.contains("dont allow") ||
+            norm.contains("do not allow") ||
+            norm.contains("deny") ||
+            norm.contains("reject") ||
+            norm.contains("decline") ||
+            norm.contains("cancel") ||
+            norm == "huy" ||
+            norm == "khong" ||
+            norm == "thoat"
+    }
+
     private fun tryHandlePermissionDialog(topWin: String, ocr: List<OcrLineBox>, service: IShellService, h: Int, displayId: Int = 0): Boolean {
-        val isPermWin = topWin.contains("permission", ignoreCase = true) ||
-            topWin.contains("GrantPermissions", ignoreCase = true)
-        if (!isPermWin) return false
-        val allowBtn = ocr.firstOrNull { ln ->
-            ln.cy > (h * 0.40).toInt() && (
-                ln.norm == "allow" || ln.norm == "cho phep" ||
-                    ln.norm.contains("while using") || ln.norm.contains("trong khi dung") ||
-                    ln.norm == "ok" || ln.norm == "allow all"
-                )
+        if (ocr.isEmpty()) return false
+        val allNorm = ocr.joinToString(" | ") { it.norm }
+        val isPermWin = PERM_KEYWORDS.any { topWin.contains(it, ignoreCase = true) }
+        val looksPermByOcr = (allNorm.contains("cho phep") && (allNorm.contains("khong") || allNorm.contains("tu choi") || allNorm.contains("chi lan nay") || allNorm.contains("trong khi dung"))) ||
+            (allNorm.contains("allow") && (allNorm.contains("don't allow") || allNorm.contains("dont allow") || allNorm.contains("deny") || allNorm.contains("while using"))) ||
+            allNorm.contains("cap quyen") ||
+            allNorm.contains("quyen truy cap") ||
+            allNorm.contains("access permission") ||
+            allNorm.contains("to access ") ||
+            allNorm.contains("send you notifications")
+        if (!isPermWin && !looksPermByOcr) return false
+
+        val bottomLines = ocr.filter { it.cy > (h * 0.35).toInt() }
+        val safePositive = bottomLines.filter { !isNegativeDialogText(it.norm) }
+        val allowBtn = safePositive.firstOrNull { ln ->
+            ln.norm == "cho phep tat ca" || ln.norm == "allow all" || ln.norm == "luon cho phep" || ln.norm == "always allow"
+        } ?: safePositive.firstOrNull { ln ->
+            ln.norm.contains("trong khi dung") || ln.norm.contains("while using")
+        } ?: safePositive.firstOrNull { ln ->
+            ln.norm == "cho phep" || ln.norm == "allow" || ln.norm == "allow access"
+        } ?: safePositive.firstOrNull { ln ->
+            ln.norm == "chi lan nay" || ln.norm == "only this time"
+        } ?: safePositive.firstOrNull { ln ->
+            ln.norm == "ok" || ln.norm == "dong y" || ln.norm == "tiep tuc" || ln.norm == "continue"
         }
         if (allowBtn != null) {
             tapAt(service, displayId, allowBtn.cx, allowBtn.cy)
@@ -617,9 +653,78 @@ object RestoreEngine {
         return false
     }
 
-    private fun launchXiaomiBackup(service: IShellService, displayId: Int) {
+    private fun tryHandleFirstRunAgreementDialog(
+        topWin: String,
+        ocr: List<OcrLineBox>,
+        service: IShellService,
+        w: Int,
+        h: Int,
+        displayId: Int = 0
+    ): String? {
+        if (ocr.isEmpty()) return null
+        val allNorm = ocr.joinToString(" | ") { it.norm }
+        val isAgreementWin = listOf("Privacy", "Disclaimer", "Agreement", "Terms", "Protocol", "Guide", "Welcome")
+            .any { topWin.contains(it, ignoreCase = true) }
+        val looksAgreementByOcr = allNorm.contains("dieu khoan") ||
+            allNorm.contains("chinh sach") ||
+            allNorm.contains("quyen rieng tu") ||
+            allNorm.contains("rieng tu") ||
+            allNorm.contains("thoa thuan") ||
+            allNorm.contains("privacy policy") ||
+            allNorm.contains("user agreement") ||
+            allNorm.contains("terms of") ||
+            allNorm.contains("dong y va tiep tuc") ||
+            allNorm.contains("agree and continue") ||
+            allNorm.contains("yeu cau quyen") ||
+            allNorm.contains("can cap quyen") ||
+            (allNorm.contains("thoat") && allNorm.contains("dong y")) ||
+            (allNorm.contains("exit") && allNorm.contains("agree")) ||
+            (allNorm.contains("tu choi") && allNorm.contains("dong y")) ||
+            (allNorm.contains("reject") && allNorm.contains("accept")) ||
+            (allNorm.contains("disagree") && allNorm.contains("agree"))
+        if (!isAgreementWin && !looksAgreementByOcr) return null
+
+        val bottomLines = ocr.filter { it.cy > (h * 0.40).toInt() }
+        val safePositive = bottomLines.filter { !isNegativeDialogText(it.norm) }
+        val exactBtn = safePositive.lastOrNull { ln ->
+            Regex("^(dong y va tiep tuc|agree and continue|dong y|chap nhan|accept|agree|cho phep|allow)$").matches(ln.norm)
+        } ?: safePositive.lastOrNull { ln ->
+            Regex("^(tiep tuc|continue|bat dau|start|da hieu|got it|xac nhan|confirm|ok)$").matches(ln.norm)
+        }
+        if (exactBtn != null) {
+            tapAt(service, displayId, exactBtn.cx, exactBtn.cy)
+            return exactBtn.text
+        }
+        // Trường hợp OCR gộp 2 nút trên cùng 1 dòng (VD: "Thoát   Đồng ý", "Từ chối   Đồng ý" hoặc "Cancel   Agree")
+        val mergedRow = bottomLines.firstOrNull { ln ->
+            (ln.norm.contains("thoat") && ln.norm.contains("dong y")) ||
+                (ln.norm.contains("exit") && ln.norm.contains("agree")) ||
+                (ln.norm.contains("tu choi") && ln.norm.contains("dong y")) ||
+                (ln.norm.contains("khong dong y") && ln.norm.contains("dong y")) ||
+                (ln.norm.contains("khong cho phep") && ln.norm.contains("cho phep")) ||
+                (ln.norm.contains("reject") && ln.norm.contains("accept")) ||
+                (ln.norm.contains("cancel") && (ln.norm.contains("agree") || ln.norm.contains("ok"))) ||
+                (ln.norm.contains("disagree") && ln.norm.contains("agree"))
+        }
+        if (mergedRow != null) {
+            val rx = (mergedRow.bounds.left + (mergedRow.bounds.width() * 0.78).toInt())
+                .coerceIn((w * 0.58).toInt(), (w * 0.90).toInt())
+            tapAt(service, displayId, rx, mergedRow.cy)
+            return "nút phải (${mergedRow.text.take(24)})"
+        }
+        val isXiaomiPrivacy = (allNorm.contains("thoa thuan") || allNorm.contains("chinh sach")) && allNorm.contains("rieng tu")
+        if (isXiaomiPrivacy) {
+            val rx = (w * 0.73).toInt()
+            val ry = (h * 0.92).toInt()
+            tapAt(service, displayId, rx, ry)
+            return "Đồng ý (mặc định)"
+        }
+        return null
+    }
+
+    private fun launchXiaomiBackup(service: IShellService, displayId: Int): String {
         val dispFlag = if (displayId > 0) "--display $displayId " else ""
-        service.exec(
+        return service.exec(
             "am start ${dispFlag}-n com.miui.backup/.local.LocalHomeActivity || am start ${dispFlag}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.miui.backup",
             6
         )
@@ -659,16 +764,33 @@ object RestoreEngine {
 
         onStep(3, if (activeDisplayId > 0) "Khởi chạy Sao lưu..." else "Mở app Sao lưu & Khôi phục...")
         onProgress(55)
+        // Chủ động cấp trước quyền truy cập bộ nhớ cho com.miui.backup (best-effort) để tránh kẹt ở máy chưa sao lưu lần nào
+        shellService.exec(
+            "appops set com.miui.backup MANAGE_EXTERNAL_STORAGE allow 2>/dev/null || true; " +
+                "pm grant com.miui.backup android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true; " +
+                "pm grant com.miui.backup android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true; " +
+                "pm grant com.miui.backup android.permission.POST_NOTIFICATIONS 2>/dev/null || true",
+            6
+        )
         if (activeDisplayId > 0) {
             shellService.exec("am force-stop com.miui.backup", 5)
         }
-        launchXiaomiBackup(shellService, activeDisplayId)
+        val launchOut = launchXiaomiBackup(shellService, activeDisplayId)
+        if (launchOut.contains("Error", ignoreCase = true) || launchOut.contains("Exception", ignoreCase = true)) {
+            onLog("⚠️ Lỗi mở Sao lưu (Display #$activeDisplayId): ${launchOut.take(160)}")
+            if (activeDisplayId > 0) {
+                shellService.destroyVirtualDisplay()
+                activeDisplayId = 0
+                launchXiaomiBackup(shellService, 0)
+            }
+        }
         Thread.sleep(700)
 
         var patternAttempts = 0
         var localHomeDone = false
         var tappedRestoreBtn = false
         var vdEmptyTicks = 0
+        var missingHomeTicks = 0
         var sawProgress = false
         var restoreDone = false
         val deadline = System.currentTimeMillis() + 180_000L
@@ -715,7 +837,30 @@ object RestoreEngine {
                 }
             }
 
-            if (topWin.contains("LocalHomeActivity") && !localHomeDone) {
+            // Kiểm tra hộp thoại xin quyền (kể cả trên Display #0 nếu hệ thống bật popup quyền ngoài màn hình ảo)
+            val permDisplay = findDisplayByKeywords(activitiesOut, winOut, PERM_KEYWORDS)
+            if (permDisplay != null) {
+                val permOcr = ocrScreen(shellService, permDisplay)
+                if (tryHandlePermissionDialog(topWin, permOcr, shellService, h, permDisplay)) {
+                    onLog("🔐 Đã tự cấp quyền cho Sao lưu (Display #$permDisplay)...")
+                    vdEmptyTicks = 0
+                    missingHomeTicks = 0
+                    Thread.sleep(800)
+                    continue
+                }
+                val agreeLbl = tryHandleFirstRunAgreementDialog(topWin, permOcr, shellService, w, h, permDisplay)
+                if (agreeLbl != null) {
+                    onLog("👆 Đã đồng ý '$agreeLbl' (Display #$permDisplay)...")
+                    vdEmptyTicks = 0
+                    missingHomeTicks = 0
+                    Thread.sleep(900)
+                    continue
+                }
+            }
+
+            // Kiểm tra hộp thoại điều khoản/xin quyền nằm đè bên trong LocalHomeActivity hoặc Activity khác của com.miui.backup
+            val isOnBackupApp = topWin.contains("LocalHomeActivity") || topWin.contains("com.miui.backup")
+            if (!localHomeDone && (isOnBackupApp || missingHomeTicks >= 2)) {
                 var ocr = ocrScreen(shellService, activeDisplayId)
                 if (activeDisplayId > 0 && ocr.isEmpty()) {
                     vdEmptyTicks++
@@ -731,6 +876,72 @@ object RestoreEngine {
                     continue
                 }
                 vdEmptyTicks = 0
+
+                if (tryHandlePermissionDialog(topWin, ocr, shellService, h, activeDisplayId)) {
+                    onLog("🔐 Đã tự cấp quyền cho Sao lưu (Display #$activeDisplayId)...")
+                    missingHomeTicks = 0
+                    Thread.sleep(850)
+                    continue
+                }
+                val agreeLbl = tryHandleFirstRunAgreementDialog(topWin, ocr, shellService, w, h, activeDisplayId)
+                if (agreeLbl != null) {
+                    onLog("👆 Đã đồng ý điều khoản '$agreeLbl' (Display #$activeDisplayId)...")
+                    missingHomeTicks = 0
+                    Thread.sleep(950)
+                    continue
+                }
+
+                // Dự phòng khi màn hình khóa ("Vẽ mẫu mở khóa" / "Quên mật khẩu") không khớp tên Activity trong dumpsys
+                val ocrNorm = ocr.joinToString(" | ") { it.norm }
+                val ocrLooksLocked = ocrNorm.contains("ve mau mo khoa") ||
+                    ocrNorm.contains("draw unlock pattern") ||
+                    ocrNorm.contains("draw pattern") ||
+                    ocrNorm.contains("quen mat khau") ||
+                    ocrNorm.contains("forgot password") ||
+                    ocrNorm.contains("forgot pattern")
+                if (ocrLooksLocked) {
+                    if (pattern.isNotBlank()) {
+                        if (patternAttempts >= 2) {
+                            onLog("⚠️ Đã thử vẽ mẫu 2 lần chưa mở được khóa.")
+                            return
+                        }
+                        patternAttempts++
+                        onLog("🔓 Tự vẽ hình mở khóa theo OCR (lần $patternAttempts, Display #$activeDisplayId, ratio=0.39)...")
+                        val drawRes = drawPattern(shellService, pattern, w, h, 0.39, activeDisplayId)
+                        if (drawRes.isNotBlank()) {
+                            onLog("⚠️ Phản hồi vẽ mẫu (Display #$activeDisplayId): ${drawRes.take(180)}")
+                        }
+                        missingHomeTicks = 0
+                        Thread.sleep(1500)
+                        continue
+                    } else if (pin.isNotBlank()) {
+                        onLog("🔓 Tự nhập mật khẩu / PIN theo OCR (Display #$activeDisplayId)...")
+                        val safePass = pin.trim().replace("'", "'\"'\"'")
+                        val pinRes = shellService.exec("${inputCmd(activeDisplayId)} text '$safePass' && ${inputCmd(activeDisplayId)} keyevent 66", 6)
+                        if (pinRes.isNotBlank()) {
+                            onLog("⚠️ Phản hồi nhập PIN (Display #$activeDisplayId): ${pinRes.take(180)}")
+                        }
+                        missingHomeTicks = 0
+                        Thread.sleep(1200)
+                        continue
+                    } else {
+                        onLog("⚠️ Phát hiện màn hình khóa ('Vẽ mẫu mở khóa') nhưng bạn chưa nhập Hình vẽ hoặc PIN trong app!")
+                        return
+                    }
+                }
+
+                if (!topWin.contains("LocalHomeActivity")) {
+                    missingHomeTicks++
+                    if (missingHomeTicks == 10) {
+                        val snap = ocr.take(5).joinToString(" | ") { it.text }.take(180)
+                        val winSnap = (activitiesOut.ifBlank { winOut }).replace(Regex("\\s+"), " ").take(140)
+                        onLog("ℹ️ Chưa vào được màn hình chính Sao lưu (OCR: ${snap.ifBlank { "trống" }} | win=$winSnap)")
+                    }
+                    Thread.sleep(600)
+                    continue
+                }
+
+                missingHomeTicks = 0
                 localHomeDone = true
                 onStep(4, "Đọc màn hình Sao lưu & Khôi phục...")
                 onProgress(65)
@@ -794,6 +1005,8 @@ object RestoreEngine {
                 tappedRestoreBtn = true
                 Thread.sleep(1000)
                 break
+            } else if (!localHomeDone && !isOnBackupApp) {
+                missingHomeTicks++
             }
             Thread.sleep(500)
         }
@@ -845,6 +1058,12 @@ object RestoreEngine {
             val lines = ocrScreen(shellService, activeDisplayId)
             if (tryHandlePermissionDialog(topWin, lines, shellService, h, activeDisplayId)) {
                 onLog("🔐 Đã tự cấp quyền trên hộp thoại Xiaomi...")
+                Thread.sleep(700)
+                continue
+            }
+            val agreeInWait = tryHandleFirstRunAgreementDialog(topWin, lines, shellService, w, h, activeDisplayId)
+            if (agreeInWait != null) {
+                onLog("👆 Đã đồng ý '$agreeInWait'...")
                 Thread.sleep(700)
                 continue
             }
