@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="adb_pairing_accessibility_label">Unlock Fps — Tự động ghép nối ADB Wi-Fi</string>
+    <string name="adb_pairing_accessibility_desc">Chỉ hoạt động trong tối đa 60 giây khi bạn bấm Ghép nối tự động trong Unlock Fps để mở Gỡ lỗi không dây, bấm Ghép nối bằng mã và tự đọc mã 6 số.</string>
+</resources>

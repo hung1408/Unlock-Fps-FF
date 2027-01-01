@@ -28,23 +28,6 @@ class PatternLockView @JvmOverloads constructor(
 
     var onPatternChanged: ((String) -> Unit)? = null
 
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-        color = Color.parseColor("#2E2E3B")
-    }
-
-    private val selectedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 5f
-        color = Color.parseColor("#3B82F6")
-    }
-
-    private val selectedHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#261D6FE8")
-    }
-
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.parseColor("#71717A")
@@ -179,11 +162,8 @@ class PatternLockView @JvmOverloads constructor(
             val (cx, cy) = nodeCenter(dot)
             val isSel = dot in selected
             if (isSel) {
-                canvas.drawCircle(cx, cy, outerR * 1.15f, selectedHaloPaint)
-                canvas.drawCircle(cx, cy, outerR, selectedRingPaint)
-                canvas.drawCircle(cx, cy, innerR * 1.2f, selectedDotPaint)
+                canvas.drawCircle(cx, cy, innerR * 1.25f, selectedDotPaint)
             } else {
-                canvas.drawCircle(cx, cy, outerR, ringPaint)
                 canvas.drawCircle(cx, cy, innerR, dotPaint)
             }
         }

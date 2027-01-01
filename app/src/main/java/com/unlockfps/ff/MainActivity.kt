@@ -1,5 +1,7 @@
 package com.unlockfps.ff
 
+import android.Manifest
+import android.animation.ValueAnimator
 import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
 import android.os.BatteryManager
@@ -18,13 +21,16 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -62,7 +68,48 @@ class MainActivity : AppCompatActivity() {
     private var selectedGame: String = "ff" // "ff" hoặc "ffmax" (chỉ dùng khi isGlobalEdition = true)
     private var hiddenRestore: Boolean = true
 
-    private var shellService: IShellService? = null
+    private var shizukuShellService: IShellService? = null
+    private var adbShellService: TcpShellService? = null
+    private var pendingPairAfterNotifPerm = false
+    private var pendingAutoNavigate = false
+    private var currentTab = 0 // 0 = Trang chủ, 1 = Ghép nối
+    private val tabColorAnims = mutableMapOf<Int, ValueAnimator>()
+
+    private val shellService: IShellService?
+        get() {
+            val adb = adbShellService
+            if (adb != null && adb.isAlive()) return adb
+            val shz = shizukuShellService
+            if (shz != null && runCatching { shz.asBinder().isBinderAlive }.getOrDefault(false)) return shz
+            return null
+        }
+
+    private val adbStateListener: (TcpShellService?) -> Unit = { svc ->
+        adbShellService = svc
+        runOnUiThread {
+            updateShizukuBadge()
+            if (svc != null && svc.isAlive()) {
+                loadDeviceInfo()
+                val pendingFps = pendingStartAfterShizuku
+                pendingStartAfterShizuku = null
+                if (pendingFps != null && !isRunning) {
+                    startUnlockFps(pendingFps)
+                }
+            }
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            UpdateChecker.notifyIfUpdateCached(this)
+        }
+        if (pendingPairAfterNotifPerm) {
+            pendingPairAfterNotifPerm = false
+            launchAdbPairingFlow(autoNavigate = pendingAutoNavigate)
+            pendingAutoNavigate = false
+        }
+    }
+
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
             ComponentName(BuildConfig.APPLICATION_ID, ShellUserService::class.java.name)
@@ -76,7 +123,7 @@ class MainActivity : AppCompatActivity() {
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             if (binder != null && binder.pingBinder()) {
-                shellService = IShellService.Stub.asInterface(binder)
+                shizukuShellService = IShellService.Stub.asInterface(binder)
                 runOnUiThread {
                     updateShizukuBadge()
                     loadDeviceInfo()
@@ -91,7 +138,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            shellService = null
+            shizukuShellService = null
             runOnUiThread { updateShizukuBadge() }
         }
     }
@@ -116,7 +163,7 @@ class MainActivity : AppCompatActivity() {
 
     private val shizukuDeadListener = Shizuku.OnBinderDeadListener {
         runOnUiThread {
-            shellService = null
+            shizukuShellService = null
             appendLog("⚠️ Kết nối Shizuku đã ngắt.")
             updateShizukuBadge()
         }
@@ -138,6 +185,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashRecorder()
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -147,11 +195,22 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-        ViewCompat.setOnApplyWindowInsetsListener(binding.rootScroll) { v, windowInsets ->
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { _, windowInsets ->
             val bars = windowInsets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            binding.rootContainer.setPadding(bars.left, bars.top, bars.right, 0)
+            val density = resources.displayMetrics.density
+            (binding.floatingNavBar.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                lp.bottomMargin = bars.bottom + (14 * density).toInt()
+                binding.floatingNavBar.layoutParams = lp
+            }
+            binding.scrollContent.setPadding(
+                binding.scrollContent.paddingLeft,
+                binding.scrollContent.paddingTop,
+                binding.scrollContent.paddingRight,
+                bars.bottom + (96 * density).toInt()
+            )
             windowInsets
         }
 
@@ -194,6 +253,10 @@ class MainActivity : AppCompatActivity() {
         binding.gameSelectorGroup.visibility = if (isGlobalEdition) android.view.View.VISIBLE else android.view.View.GONE
         updateSelectionUi()
 
+        LocalAdbManager.addListener(adbStateListener)
+        AdbPairingService.onStatusLog = { msg -> runOnUiThread { appendLog(msg) } }
+        adbShellService = LocalAdbManager.getHelperService()
+
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
         Shizuku.addBinderDeadListener(shizukuDeadListener)
@@ -203,6 +266,7 @@ class MainActivity : AppCompatActivity() {
         val appTag = if (isGlobalEdition) "Unlock Fps FF & MAX" else "Unlock Fps FreeFire VN"
         binding.tvAppVersionSub.text = "${BuildConfig.VERSION_NAME} • $appTag"
         binding.tvAppVersionSub.setOnClickListener {
+            maybeRequestNotifPermission(force = true)
             appendLog("🔄 Đang kiểm tra bản cập nhật trên GitHub...")
             UpdateChecker.checkForUpdate(
                 this,
@@ -213,7 +277,12 @@ class MainActivity : AppCompatActivity() {
             )
         }
         appendLog("✅ Kích hoạt thành công")
+        showLastCrashIfAny()
+        if (LocalAdbManager.isPaired(this)) {
+            tryAutoConnectAdb(silent = true)
+        }
         syncShizukuState(autoRequestPermission = true)
+        maybeRequestNotifPermission(force = false)
         UpdateChecker.checkForUpdate(
             this,
             force = false,
@@ -221,6 +290,15 @@ class MainActivity : AppCompatActivity() {
             onLog = { msg -> appendLog(msg) },
             onUpdateAvailable = { info -> showUpdateBanner(info) }
         )
+    }
+
+    private fun maybeRequestNotifPermission(force: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("uf_prefs", MODE_PRIVATE)
+        if (!force && prefs.getBoolean("asked_notif_perm", false)) return
+        prefs.edit().putBoolean("asked_notif_perm", true).apply()
+        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun showUpdateBanner(info: UpdateInfo) {
@@ -238,15 +316,22 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        adbShellService = LocalAdbManager.getHelperService()
+        if (adbShellService == null && LocalAdbManager.isPaired(this)) {
+            tryAutoConnectAdb(silent = true)
+        }
         syncShizukuState(autoRequestPermission = true)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        LocalAdbManager.removeListener(adbStateListener)
+        AdbPairingService.onStatusLog = null
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
         Shizuku.removeBinderDeadListener(shizukuDeadListener)
         runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+        LocalAdbManager.disconnectHelper()
         uiScope.cancel()
     }
 
@@ -266,17 +351,45 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupListeners() {
         binding.btnShizukuStatus.setOnClickListener {
-            val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+            val adbAlive = adbShellService?.isAlive() == true
+            val shzAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
             val perm = hasShizukuPermission()
-            appendLog("🔍 Kiểm tra Shizuku: binder=$alive, perm=$perm, service=${shellService != null}")
-            if (!alive) {
-                openShizukuApp()
-                return@setOnClickListener
+            appendLog("🔍 Trạng thái: adbWifi=$adbAlive, paired=${LocalAdbManager.isPaired(this)}, shizuku=$shzAlive, perm=$perm, service=${shellService != null}")
+        }
+
+        // 2 tab dạng pill nổi: Trang chủ / Ghép nối
+        binding.tabHome.setOnClickListener { switchTab(0) }
+        binding.tabPairing.setOnClickListener { switchTab(1) }
+
+        binding.btnPairAuto.setOnClickListener {
+            if (isAccessibilityServiceEnabled()) {
+                pendingStartAfterShizuku = null
+                startAdbPairingWithPermission(autoNavigate = true)
+            } else {
+                showAutoPairAccessibilityDialog()
             }
-            if (!perm) {
+        }
+        binding.btnPairManual.setOnClickListener {
+            pendingStartAfterShizuku = null
+            startAdbPairingWithPermission(autoNavigate = false)
+        }
+        binding.btnPairReconnect.setOnClickListener {
+            tryAutoConnectAdb(silent = false)
+        }
+        binding.btnOpenAccessibility.setOnClickListener {
+            openAccessibilitySettings()
+        }
+        binding.btnOpenAppInfo.setOnClickListener {
+            openAppInfoSettings()
+        }
+        binding.btnUseShizuku.setOnClickListener {
+            val shzAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+            if (!shzAlive) {
+                openShizukuApp()
+            } else if (!hasShizukuPermission()) {
                 runCatching { Shizuku.requestPermission(1001) }
                     .onFailure { appendLog("❌ Lỗi xin quyền Shizuku: ${it.message}") }
-            } else if (shellService == null || shellService?.asBinder()?.isBinderAlive != true) {
+            } else {
                 bindShizukuService()
             }
         }
@@ -366,30 +479,149 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun animateTabTextAndIcon(
+        tv: TextView,
+        iv: android.widget.ImageView,
+        fromColor: Int,
+        toColor: Int,
+        toAlpha: Float
+    ) {
+        val ease = PathInterpolator(0.4f, 0.0f, 0.2f, 1.0f)
+        tabColorAnims[tv.id]?.cancel()
+        val anim = ValueAnimator.ofArgb(fromColor, toColor).apply {
+            duration = 260L
+            interpolator = ease
+            addUpdateListener { a ->
+                val c = a.animatedValue as Int
+                tv.setTextColor(c)
+                iv.imageTintList = ColorStateList.valueOf(c)
+            }
+            start()
+        }
+        tabColorAnims[tv.id] = anim
+        iv.animate().cancel()
+        iv.animate()
+            .alpha(toAlpha)
+            .setDuration(260L)
+            .setInterpolator(ease)
+            .start()
+    }
+
+    private fun switchTab(tabIndex: Int) {
+        if (currentTab == tabIndex) return
+        val prevTab = currentTab
+        currentTab = tabIndex
+        val onHome = tabIndex == 0
+        val activeColor = Color.parseColor("#C8C8C8")
+        val inactiveColor = Color.parseColor("#9E9E9E")
+        val ease = PathInterpolator(0.4f, 0.0f, 0.2f, 1.0f)
+
+        // Trượt khung pill bên trong từ tab cũ sang tab mới
+        val slideBlock = {
+            val targetX = if (onHome) 0f else (binding.tabPairing.x - binding.tabHome.x)
+            val targetW = if (onHome) binding.tabHome.width else binding.tabPairing.width
+            if (targetW > 0 && binding.navActiveIndicator.layoutParams.width != targetW) {
+                binding.navActiveIndicator.layoutParams = binding.navActiveIndicator.layoutParams.apply {
+                    width = targetW
+                }
+            }
+            binding.navActiveIndicator.animate().cancel()
+            binding.navActiveIndicator.animate()
+                .translationX(targetX)
+                .setDuration(280L)
+                .setInterpolator(ease)
+                .start()
+        }
+        if (binding.tabPairing.width > 0) slideBlock() else binding.floatingNavBar.post(slideBlock)
+
+        if (onHome) {
+            animateTabTextAndIcon(binding.tvTabHome, binding.ivTabHome, inactiveColor, activeColor, 1f)
+            animateTabTextAndIcon(binding.tvTabPairing, binding.ivTabPairing, activeColor, inactiveColor, 0.72f)
+        } else {
+            animateTabTextAndIcon(binding.tvTabHome, binding.ivTabHome, activeColor, inactiveColor, 0.72f)
+            animateTabTextAndIcon(binding.tvTabPairing, binding.ivTabPairing, inactiveColor, activeColor, 1f)
+            updateShizukuBadge()
+        }
+
+        // Chuyển nhẹ nội dung giữa 2 tab
+        val inPanel = if (onHome) binding.panelHome else binding.panelPairing
+        val outPanel = if (onHome) binding.panelPairing else binding.panelHome
+        val dir = if (tabIndex > prevTab) 1f else -1f
+        val offsetPx = 18f * resources.displayMetrics.density
+
+        outPanel.animate().cancel()
+        inPanel.animate().cancel()
+        outPanel.visibility = View.GONE
+        outPanel.alpha = 1f
+        outPanel.translationX = 0f
+
+        inPanel.visibility = View.VISIBLE
+        inPanel.alpha = 0f
+        inPanel.translationX = offsetPx * dir
+        inPanel.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(240L)
+            .setInterpolator(ease)
+            .start()
+
+        binding.rootScroll.scrollTo(0, 0)
+    }
+
     private fun updateShizukuBadge() {
-        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val adbAlive = adbShellService?.isAlive() == true
+        val shzSvcAlive = shizukuShellService != null && runCatching { shizukuShellService?.asBinder()?.isBinderAlive == true }.getOrDefault(false)
+        val shzBinder = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val paired = LocalAdbManager.isPaired(this)
+        val accEnabled = isAccessibilityServiceEnabled()
+
         when {
-            shellService != null -> {
+            adbAlive -> {
+                binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_green)
+                binding.btnShizukuStatus.setTextColor(Color.parseColor("#86EFAC"))
+                binding.btnShizukuStatus.text = "ĐÃ BẬT ADB WIFI"
+                binding.tvPairStatusTitle.setTextColor(Color.parseColor("#86EFAC"))
+                binding.tvPairStatusTitle.text = "Đã kết nối ADB Wi-Fi"
+            }
+            shzSvcAlive -> {
                 binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_green)
                 binding.btnShizukuStatus.setTextColor(Color.parseColor("#86EFAC"))
                 binding.btnShizukuStatus.text = "ĐÃ BẬT SHIZUKU"
+                binding.tvPairStatusTitle.setTextColor(Color.parseColor("#86EFAC"))
+                binding.tvPairStatusTitle.text = "Đã kết nối Shizuku"
             }
-            alive && hasShizukuPermission() -> {
+            LocalAdbManager.isConnectingNow() || (shzBinder && hasShizukuPermission()) -> {
                 binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_green)
                 binding.btnShizukuStatus.setTextColor(Color.parseColor("#86EFAC"))
                 binding.btnShizukuStatus.text = "ĐANG KẾT NỐI..."
+                binding.tvPairStatusTitle.setTextColor(Color.parseColor("#FDE68A"))
+                binding.tvPairStatusTitle.text = "Đang kết nối..."
             }
-            alive -> {
+            shzBinder -> {
                 binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_red)
                 binding.btnShizukuStatus.setTextColor(Color.parseColor("#FDE68A"))
                 binding.btnShizukuStatus.text = "CẤP QUYỀN SHIZUKU"
+                binding.tvPairStatusTitle.setTextColor(Color.parseColor("#FDE68A"))
+                binding.tvPairStatusTitle.text = "Chưa cấp quyền Shizuku"
             }
             else -> {
                 binding.btnShizukuStatus.setBackgroundResource(R.drawable.bg_pill_red)
                 binding.btnShizukuStatus.setTextColor(Color.parseColor("#FCA5A5"))
-                binding.btnShizukuStatus.text = "CHƯA BẬT SHIZUKU"
+                binding.btnShizukuStatus.text = "BẬT ADB WIFI"
+                binding.tvPairStatusTitle.setTextColor(Color.parseColor("#FCA5A5"))
+                binding.tvPairStatusTitle.text = "Chưa kết nối"
             }
         }
+
+        val pairTxt = if (paired) "Đã ghép nối" else "Chưa ghép nối"
+        val accTxt = if (accEnabled) "Đã bật" else "Chưa bật"
+        binding.tvPairStatusDetail.text = "ADB Wi-Fi: $pairTxt • Hỗ trợ tiếp cận: $accTxt"
+        binding.btnOpenAccessibility.text = if (accEnabled) {
+            "✅ Đã bật Hỗ trợ tiếp cận (Tự động ghép nối)"
+        } else {
+            "Bật Hỗ trợ tiếp cận (Tự động ghép nối)"
+        }
+        binding.btnPairReconnect.isEnabled = paired && !adbAlive
     }
 
     private fun loadDeviceInfo() {
@@ -588,42 +820,162 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Yêu cầu bật & cấp quyền Shizuku trước khi đọc/giải nén file ZIP. */
-    private fun ensureShizukuReadyForRun(fps: String): Boolean {
-        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-        if (!alive) {
-            pendingStartAfterShizuku = null
-            appendLog("⚠️ Cần bật & cấp quyền Shizuku trước khi chạy!")
-            AlertDialog.Builder(this)
-                .setTitle("Yêu cầu quyền Shizuku")
-                .setMessage("Bạn cần bật dịch vụ Shizuku và cấp quyền trước khi Unlock ${fps}FPS.")
-                .setPositiveButton("Mở Shizuku") { _, _ -> openShizukuApp() }
-                .setNegativeButton("Đóng", null)
-                .show()
-            updateShizukuBadge()
-            return false
+    private fun installCrashRecorder() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val trace = android.util.Log.getStackTraceString(throwable).take(1200)
+                getSharedPreferences("uf_crash", MODE_PRIVATE).edit()
+                    .putString("last_crash", "${throwable.javaClass.name}: ${throwable.message}\n$trace")
+                    .commit()
+            }
+            prev?.uncaughtException(thread, throwable)
         }
-        if (!hasShizukuPermission()) {
-            pendingStartAfterShizuku = fps
-            appendLog("🔐 Đang yêu cầu cấp quyền Shizuku...")
-            runCatching { Shizuku.requestPermission(1001) }
-                .onFailure {
-                    pendingStartAfterShizuku = null
-                    appendLog("❌ Lỗi xin quyền Shizuku: ${it.message}")
+    }
+
+    private fun showLastCrashIfAny() {
+        val crashPrefs = getSharedPreferences("uf_crash", MODE_PRIVATE)
+        val last = crashPrefs.getString("last_crash", null)
+        if (!last.isNullOrBlank()) {
+            appendLog("❌ Lỗi crash lần trước:\n${last.take(800)}")
+            crashPrefs.edit().remove("last_crash").apply()
+        }
+    }
+
+    private fun tryAutoConnectAdb(silent: Boolean) {
+        if (adbShellService?.isAlive() == true || LocalAdbManager.isConnectingNow()) return
+        if (!silent) appendLog("⏳ Đang tự kết nối ADB Wi-Fi...")
+        updateShizukuBadge()
+        uiScope.launch {
+            val svc = try {
+                withContext(Dispatchers.IO) {
+                    LocalAdbManager.autoConnectAndStartHelper(applicationContext, 5000L) { msg ->
+                        runOnUiThread { appendLog(msg) }
+                    }
                 }
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    appendLog("⚠️ Lỗi ADB Wi-Fi: ${t.javaClass.simpleName}: ${t.message}")
+                }
+                null
+            }
+            if (svc == null && !silent) {
+                val err = LocalAdbManager.getLastError()
+                appendLog("⚠️ Chưa tự kết nối được ADB Wi-Fi: $err")
+            }
             updateShizukuBadge()
-            return false
         }
-        val svc = shellService
-        if (svc == null || !svc.asBinder().isBinderAlive) {
-            shellService = null
+    }
+
+    private fun openWirelessDebuggingSettings() {
+        val candidates = listOf(
+            Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS"),
+            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (it in candidates) {
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching {
+                startActivity(it)
+                true
+            }.getOrDefault(false)
+            if (ok) return
+        }
+    }
+
+    private fun isAccessibilityServiceEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val target = "$packageName/${AdbPairingAccessibilityService::class.java.name}"
+        val shortTarget = "$packageName/.${AdbPairingAccessibilityService::class.java.simpleName}"
+        return enabled.split(':').any { it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true) }
+    }
+
+    private fun startAdbPairingWithPermission(autoNavigate: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingPairAfterNotifPerm = true
+            pendingAutoNavigate = autoNavigate
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        launchAdbPairingFlow(autoNavigate = autoNavigate)
+    }
+
+    private fun launchAdbPairingFlow(autoNavigate: Boolean) {
+        AdbPairingService.start(this, autoNavigate = autoNavigate)
+        if (autoNavigate) {
+            appendLog("⚡ Đang tự đẩy vào Gỡ lỗi Wi-Fi để tự động ghép nối...")
+        } else {
+            appendLog("📡 Đã bật ghép nối ADB Wi-Fi. Hãy mở 'Gỡ lỗi qua Wi-Fi' → 'Ghép nối thiết bị bằng mã ghép nối'.")
+        }
+        openWirelessDebuggingSettings()
+    }
+
+    private fun openAppInfoSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
+        Toast.makeText(
+            this,
+            "Nhấn dấu 3 chấm góc trên → 'Cho phép cài đặt bị hạn chế'",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun openAccessibilitySettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
+        Toast.makeText(
+            this,
+            "Bật 'Unlock Fps — Tự động ghép nối ADB Wi-Fi'",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun showAutoPairAccessibilityDialog() {
+        StyledPopup.show(
+            activity = this,
+            title = "Ghép nối tự động",
+            message = "Tính năng tự động cần bật dịch vụ Hỗ trợ tiếp cận của Unlock Fps để tự mở Gỡ lỗi Wi-Fi, bấm Ghép nối bằng mã và tự đọc mã 6 số (chỉ chạy trong tối đa 60 giây khi ghép nối).\n\n" +
+                "Trên Android 13+, nếu công tắc bị mờ ('cài đặt bị hạn chế'), hãy bấm 'Thông tin app' → dấu 3 chấm → 'Cho phép cài đặt bị hạn chế'.",
+            buttons = listOf(
+                PopupButton(label = "Cho phép", isPrimary = true) { openAccessibilitySettings() },
+                PopupButton(label = "Thông tin app", isPrimary = false) { openAppInfoSettings() },
+                PopupButton(label = "Thủ công", isPrimary = false) {
+                    startAdbPairingWithPermission(autoNavigate = false)
+                }
+            )
+        )
+    }
+
+    /** Yêu cầu bật ADB Wi-Fi nội bộ (ưu tiên) hoặc Shizuku (dự phòng) trước khi chạy. */
+    private fun ensureShizukuReadyForRun(fps: String): Boolean {
+        if (shellService != null) return true
+
+        val shzAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (shzAlive && hasShizukuPermission()) {
             pendingStartAfterShizuku = fps
             appendLog("⏳ Đang kết nối dịch vụ Shizuku...")
             bindShizukuService()
             updateShizukuBadge()
             return false
         }
-        return true
+
+        pendingStartAfterShizuku = fps
+        appendLog("⚠️ Chưa kết nối ADB Wi-Fi / Shizuku — chuyển sang tab Ghép nối.")
+        switchTab(1)
+        updateShizukuBadge()
+        return false
     }
 
     private fun startUnlockFps(fps: String) {
@@ -706,21 +1058,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        binding.tvLog.append("[$ts] $msg\n")
+        val line = "[$ts] $msg"
+        binding.tvLog.append("$line\n")
         binding.logScroll.post { binding.logScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+        binding.tvPairLogPreview.text = line
     }
 
     private fun showPatternPickerDialog() {
         val density = resources.displayMetrics.density
-        val padH = (20 * density).toInt()
-        val padV = (16 * density).toInt()
         val boardPx = (260 * density).toInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(padH, padV, padH, (8 * density).toInt())
+            setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#16161B"))
         }
 
         val currentPat = savedPattern
@@ -749,32 +1100,30 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(patternView, LinearLayout.LayoutParams(boardPx, boardPx))
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Hình vẽ mở khóa")
-            .setView(root)
-            .setNeutralButton("Xóa lại", null)
-            .setNegativeButton("Hủy", null)
-            .setPositiveButton("Lưu") { _, _ ->
-                val pat = patternView.getPatternString()
-                savedPattern = pat
-                val prefsEdit = getSharedPreferences("uf_prefs", MODE_PRIVATE).edit()
-                    .putString("pattern", pat)
-                if (pat.isNotBlank()) {
-                    binding.etPin.setText("")
-                    prefsEdit.putString("pin", "")
-                    appendLog("🔒 Đã lưu hình vẽ mở khóa (${pat.length} điểm).")
-                } else {
-                    appendLog("🔓 Đã xóa hình vẽ mở khóa.")
-                }
-                prefsEdit.apply()
-            }
-            .create()
-
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-                patternView.clearPattern()
-            }
-        }
-        dialog.show()
+        StyledPopup.show(
+            activity = this,
+            title = "Hình vẽ mở khóa",
+            customView = root,
+            buttons = listOf(
+                PopupButton(label = "Lưu", isPrimary = true) {
+                    val pat = patternView.getPatternString()
+                    savedPattern = pat
+                    val prefsEdit = getSharedPreferences("uf_prefs", MODE_PRIVATE).edit()
+                        .putString("pattern", pat)
+                    if (pat.isNotBlank()) {
+                        binding.etPin.setText("")
+                        prefsEdit.putString("pin", "")
+                        appendLog("🔒 Đã lưu hình vẽ mở khóa (${pat.length} điểm).")
+                    } else {
+                        appendLog("🔓 Đã xóa hình vẽ mở khóa.")
+                    }
+                    prefsEdit.apply()
+                },
+                PopupButton(label = "Xóa lại", isPrimary = false, dismissOnClick = false) {
+                    patternView.clearPattern()
+                },
+                PopupButton(label = "Hủy", isPrimary = false)
+            )
+        )
     }
 }

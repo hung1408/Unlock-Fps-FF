@@ -12,7 +12,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 10
-        versionName = "1.56.6"
+        versionName = "1.56.7"
     }
 
     signingConfigs {
@@ -67,6 +67,21 @@ android {
         noCompress += listOf("zip", "apk")
     }
 
+    packaging {
+        resources {
+            excludes += listOf(
+                "META-INF/INDEX.LIST",
+                "META-INF/*.SF",
+                "META-INF/*.DSA",
+                "META-INF/*.RSA",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            )
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -85,9 +100,14 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Shizuku SDK (shell privilege via Wireless ADB without Root/PC)
+    // Shizuku SDK (giữ lại làm dự phòng)
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    // Built-in Wireless Debugging (ADB TLS + SPAKE2) — không cần cài app Shizuku/Shizuku Next
+    // (X.509 self-signed cert được tạo thuần DER/ASN.1 để tránh xung đột BouncyCastle trên Android)
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
 
     // On-device offline OCR (works across FLAG_SECURE via Shizuku screencap)
     implementation("com.google.mlkit:text-recognition:16.0.1")

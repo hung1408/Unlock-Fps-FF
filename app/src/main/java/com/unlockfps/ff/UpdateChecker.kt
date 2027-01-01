@@ -1,11 +1,20 @@
 package com.unlockfps.ff
 
+import android.Manifest
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,12 +33,16 @@ data class UpdateInfo(
 
 object UpdateChecker {
 
+    private const val UPDATE_CHANNEL_ID = "uf_app_update"
+    private const val UPDATE_NOTIF_ID = 4301
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     @Volatile
     private var cachedUpdate: UpdateInfo? = null
     @Volatile
     private var isChecking = false
     private val shownForActivityAndVersion = mutableSetOf<String>()
+    private val notifiedVersions = mutableSetOf<String>()
 
     private var currentActivityRef: WeakReference<Activity>? = null
     private var pendingShowDialog = false
@@ -198,6 +211,78 @@ object UpdateChecker {
         }
     }
 
+    private fun ensureUpdateChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channel = NotificationChannel(
+                UPDATE_CHANNEL_ID,
+                "Cập nhật ứng dụng",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Thông báo nổi khi có phiên bản mới trên GitHub"
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return granted && NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+
+    fun postUpdateNotification(context: Context, info: UpdateInfo, force: Boolean = false) {
+        if (!hasNotificationPermission(context)) return
+        if (!force && !notifiedVersions.add(info.version)) return
+        if (force) notifiedVersions.add(info.version)
+
+        ensureUpdateChannel(context)
+        val verClean = info.version.removePrefix("v").removePrefix("V")
+        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(info.pageUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = PendingIntent.getActivity(context, UPDATE_NOTIF_ID, openIntent, piFlags)
+
+        val body = buildString {
+            append("Hiện tại: v${BuildConfig.VERSION_NAME} • Nhấn Update để tải trên GitHub")
+            if (info.notes.isNotBlank()) {
+                val trimmed = if (info.notes.length > 180) info.notes.take(180) + "..." else info.notes
+                append("\n$trimmed")
+            }
+        }
+
+        val notif = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Đã có bản cập nhật mới: v$verClean")
+            .setContentText("Hiện tại: v${BuildConfig.VERSION_NAME} • Nhấn để tải trên GitHub")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .addAction(0, "Update", pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(UPDATE_NOTIF_ID, notif)
+        }
+    }
+
+    fun notifyIfUpdateCached(context: Context) {
+        val info = cachedUpdate ?: return
+        if (isNewerVersion(info.version, BuildConfig.VERSION_NAME)) {
+            postUpdateNotification(context, info, force = false)
+        }
+    }
+
     private fun deliverResult(
         activity: Activity,
         info: UpdateInfo,
@@ -208,6 +293,7 @@ object UpdateChecker {
 
         if (isNewerVersion(info.version, BuildConfig.VERSION_NAME)) {
             currentBannerRef?.invoke(info)
+            postUpdateNotification(activity.applicationContext, info, force = force)
             val key = "${activity.javaClass.name}:${info.version}"
             if (showDialog && (force || !shownForActivityAndVersion.contains(key))) {
                 showUpdateDialog(activity, info, currentLogRef)
@@ -244,13 +330,16 @@ object UpdateChecker {
             }
         }
 
-        AlertDialog.Builder(activity)
-            .setTitle("Có bản cập nhật mới")
-            .setMessage(msg)
-            .setPositiveButton("Update") { _, _ ->
-                openUpdatePage(activity, info)
-            }
-            .setNegativeButton("Để sau", null)
-            .show()
+        StyledPopup.show(
+            activity = activity,
+            title = "Có bản cập nhật mới",
+            message = msg,
+            buttons = listOf(
+                PopupButton(label = "Update", isPrimary = true) {
+                    openUpdatePage(activity, info)
+                },
+                PopupButton(label = "Để sau", isPrimary = false)
+            )
+        )
     }
 }
